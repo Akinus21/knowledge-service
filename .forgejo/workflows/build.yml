@@ -1,0 +1,24 @@
+name: Build and Push
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_HOST: tcp://dind:2375
+    steps:
+      - uses: actions/checkout@v4
+      - name: Login to Forgejo registry
+        run: echo "${{ secrets.FORGEJOBOT_TOKEN }}" | docker login forge.akinus21.com -u akinus --password-stdin
+      - name: Debug Docker Environment
+        run: |
+          echo "DOCKER_HOST=$DOCKER_HOST"
+          env | sort | grep DOCKER || true
+          which docker || true
+          docker version || true
+
+      - name: Build and push
+        run: |
+          docker build -t forge.akinus21.com/akinus/knowledge-service:latest .
+          docker push forge.akinus21.com/akinus/knowledge-service:latest
