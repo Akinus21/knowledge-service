@@ -62,6 +62,7 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
             domain TEXT NOT NULL,
             record_id UUID,
             content_length INT,
+            chunks_created INT,
             error TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -70,10 +71,70 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     .execute(db)
     .await?;
 
+    // Older deployments may already have this table without the column -
+    // add it if missing, harmless if it already exists.
+    sqlx::query("ALTER TABLE kb_jobs ADD COLUMN IF NOT EXISTS chunks_created INT")
+        .execute(db)
+        .await?;
+
     Ok(())
 }
 
 /// Embeds text via Ollama's native embeddings endpoint.
+/// Splits content into chunks safe for embedding, since nomic-embed-text
+/// (and most embedding models) have a hard context limit that a
+/// multi-page vision-described document can easily exceed - a 20-page
+/// document with detailed per-page descriptions can produce tens of
+/// thousands of characters as one blob, which is what triggered
+/// "input length exceeds the context length" in practice.
+///
+/// Chunks split on "--- Page N ---" boundaries when present (from the
+/// vision pipeline), grouping consecutive pages together up to
+/// MAX_CHUNK_CHARS rather than embedding one giant blob or splitting
+/// mid-page. Content without page markers (plain pasted text) falls back
+/// to fixed-size splitting on paragraph boundaries.
+pub fn chunk_content(content: &str) -> Vec<String> {
+    const MAX_CHUNK_CHARS: usize = 3000;
+
+    if content.contains("--- Page ") {
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+
+        for page_block in content.split("--- Page ").filter(|s| !s.trim().is_empty()) {
+            let page_text = format!("--- Page {page_block}");
+            if !current.is_empty() && current.len() + page_text.len() > MAX_CHUNK_CHARS {
+                chunks.push(std::mem::take(&mut current));
+            }
+            current.push_str(&page_text);
+            current.push_str("\n\n");
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        if chunks.is_empty() {
+            chunks.push(content.to_string());
+        }
+        chunks
+    } else if content.len() <= MAX_CHUNK_CHARS {
+        vec![content.to_string()]
+    } else {
+        // Fall back to splitting on paragraph breaks, grouping up to the limit.
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+        for para in content.split("\n\n") {
+            if !current.is_empty() && current.len() + para.len() > MAX_CHUNK_CHARS {
+                chunks.push(std::mem::take(&mut current));
+            }
+            current.push_str(para);
+            current.push_str("\n\n");
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        chunks
+    }
+}
+
 pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::Vector> {
     let resp = state
         .client
