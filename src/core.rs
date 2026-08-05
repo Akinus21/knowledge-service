@@ -54,6 +54,22 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     .execute(db)
     .await?;
 
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS kb_jobs (
+            id UUID PRIMARY KEY,
+            status TEXT NOT NULL,
+            title TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            record_id UUID,
+            content_length INT,
+            error TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )",
+    )
+    .execute(db)
+    .await?;
+
     Ok(())
 }
 
