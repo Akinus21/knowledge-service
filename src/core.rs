@@ -136,18 +136,51 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
     let input_path = format!("{work_dir}/input.{extension}");
     tokio::fs::write(&input_path, doc_bytes).await?;
 
+    // Headless LibreOffice is well known to hang indefinitely, especially
+    // on a container's first-ever conversion, or when concurrent/repeated
+    // invocations contend over the same default user profile directory.
+    // Both problems are fixed by (a) giving every invocation its own
+    // isolated profile directory via -env:UserInstallation, and (b) a hard
+    // timeout so a hang produces a real, logged error instead of the
+    // request just hanging forever with no way to diagnose it.
+    const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    let profile_dir = format!("{work_dir}/profile");
+
+    tracing::info!("render_document_pages: starting soffice conversion (timeout {}s)", COMMAND_TIMEOUT.as_secs());
+
     // Convert to PDF first (soffice handles docx/pptx/xlsx/odt/etc uniformly this way).
-    let convert_output = tokio::process::Command::new(&state.config.soffice_path)
-        .args([
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            &work_dir,
-            &input_path,
-        ])
-        .output()
-        .await?;
+    let convert_result = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        tokio::process::Command::new(&state.config.soffice_path)
+            .args([
+                "--headless",
+                &format!("-env:UserInstallation=file://{profile_dir}"),
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                &work_dir,
+                &input_path,
+            ])
+            .output(),
+    )
+    .await;
+
+    let convert_output = match convert_result {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(anyhow!("failed to spawn soffice: {e}"));
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(anyhow!(
+                "soffice conversion timed out after {}s — this is a known headless LibreOffice failure mode, not necessarily a problem with this specific file",
+                COMMAND_TIMEOUT.as_secs()
+            ));
+        }
+    };
+
+    tracing::info!("render_document_pages: soffice conversion finished (success={})", convert_output.status.success());
 
     if !convert_output.status.success() {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
@@ -159,17 +192,36 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 
     let pdf_path = format!("{work_dir}/input.pdf");
 
+    tracing::info!("render_document_pages: starting pdftoppm rendering");
+
     // Render PDF pages to PNG.
-    let render_output = tokio::process::Command::new("pdftoppm")
-        .args([
-            "-png",
-            "-r",
-            "100",
-            &pdf_path,
-            &format!("{work_dir}/page"),
-        ])
-        .output()
-        .await?;
+    let render_result = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        tokio::process::Command::new("pdftoppm")
+            .args([
+                "-png",
+                "-r",
+                "100",
+                &pdf_path,
+                &format!("{work_dir}/page"),
+            ])
+            .output(),
+    )
+    .await;
+
+    let render_output = match render_result {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(anyhow!("failed to spawn pdftoppm: {e}"));
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(anyhow!("pdftoppm rendering timed out after {}s", COMMAND_TIMEOUT.as_secs()));
+        }
+    };
+
+    tracing::info!("render_document_pages: pdftoppm finished (success={})", render_output.status.success());
 
     if !render_output.status.success() {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
@@ -202,6 +254,8 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
         return Err(anyhow!("no pages were rendered from the document"));
     }
 
+    tracing::info!("render_document_pages: rendered {} pages", pages_b64.len());
+
     Ok(pages_b64)
 }
 
@@ -213,7 +267,7 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 /// document processed one vision call at a time can easily take minutes,
 /// which is long enough to exceed most reverse-proxy timeouts (and, on
 /// Cloudflare free/pro tiers, a hard ~100s limit no server-side config can
-/// override). Concurrency turns "N pages x per-page time" into roughly
+/// override). Concurrency turns "N pages × per-page time" into roughly
 /// "the slowest single page's time," which is the fix that actually
 /// matters here, not a longer timeout tolerating a slow sequential process.
 pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], extension: &str) -> Result<String> {
