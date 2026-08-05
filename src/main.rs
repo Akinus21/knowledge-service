@@ -163,6 +163,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
 }
 
 async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
+    tracing::info!("create_record: request received");
+
     let mut domain_name: Option<String> = None;
     let mut title: Option<String> = None;
     let mut filename: Option<String> = None;
@@ -174,7 +176,10 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("multipart error: {e}")),
+            Err(e) => {
+                tracing::warn!("create_record: multipart error: {e}");
+                return err_json(StatusCode::BAD_REQUEST, format!("multipart error: {e}"));
+            }
         };
         match field.name() {
             Some("domain") => domain_name = field.text().await.ok(),
@@ -187,12 +192,16 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
                     .and_then(|f| f.rsplit_once('.'))
                     .map(|(_, ext)| ext.to_lowercase());
                 file_bytes = field.bytes().await.ok().map(|b| b.to_vec());
+                if let Some(bytes) = &file_bytes {
+                    tracing::info!("create_record: received file '{:?}' ({} bytes, ext={:?})", filename, bytes.len(), extension);
+                }
             }
             _ => {}
         }
     }
 
     let (Some(domain_name), Some(title)) = (domain_name, title) else {
+        tracing::warn!("create_record: missing domain or title");
         return err_json(StatusCode::BAD_REQUEST, "domain and title are required");
     };
 
@@ -203,29 +212,43 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
         .unwrap_or(None);
 
     let Some(domain_id) = domain_id else {
+        tracing::warn!("create_record: domain '{domain_name}' does not exist");
         return err_json(StatusCode::BAD_REQUEST, format!("domain '{domain_name}' does not exist — create it first"));
     };
 
     // Determine the content text: either raw pasted text, or run the
     // vision-ingestion pipeline for an uploaded office document.
     let content = if let Some(text) = raw_text {
+        tracing::info!("create_record: using raw pasted text ({} chars)", text.len());
         text
     } else if let (Some(bytes), Some(ext)) = (&file_bytes, &extension) {
         if ext == "txt" || ext == "md" {
             String::from_utf8_lossy(bytes).to_string()
         } else {
+            tracing::info!("create_record: starting vision ingestion pipeline for '{title}' ({ext})");
             match core::ingest_document_to_text(&state, bytes, ext).await {
-                Ok(text) => text,
-                Err(e) => return err_json(StatusCode::BAD_GATEWAY, format!("document ingestion failed: {e}")),
+                Ok(text) => {
+                    tracing::info!("create_record: vision ingestion succeeded for '{title}' ({} chars extracted)", text.len());
+                    text
+                }
+                Err(e) => {
+                    tracing::error!("create_record: vision ingestion FAILED for '{title}': {e}");
+                    return err_json(StatusCode::BAD_GATEWAY, format!("document ingestion failed: {e}"));
+                }
             }
         }
     } else {
+        tracing::warn!("create_record: neither text nor file provided");
         return err_json(StatusCode::BAD_REQUEST, "either 'text' or 'file' must be provided");
     };
 
+    tracing::info!("create_record: embedding content for '{title}'");
     let embedding = match core::embed_text(&state, &content).await {
         Ok(e) => e,
-        Err(e) => return err_json(StatusCode::BAD_GATEWAY, format!("embedding failed: {e}")),
+        Err(e) => {
+            tracing::error!("create_record: embedding FAILED for '{title}': {e}");
+            return err_json(StatusCode::BAD_GATEWAY, format!("embedding failed: {e}"));
+        }
     };
 
     let id = Uuid::new_v4();
@@ -242,8 +265,14 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
     .await;
 
     match result {
-        Ok(_) => Json(json!({ "ok": true, "id": id, "title": title, "content_length": content.len() })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("insert failed: {e}")),
+        Ok(_) => {
+            tracing::info!("create_record: SUCCESS for '{title}' ({} chars)", content.len());
+            Json(json!({ "ok": true, "id": id, "title": title, "content_length": content.len() })).into_response()
+        }
+        Err(e) => {
+            tracing::error!("create_record: DB insert FAILED for '{title}': {e}");
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("insert failed: {e}"))
+        }
     }
 }
 
