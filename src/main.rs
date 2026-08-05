@@ -136,7 +136,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
     let rows = if let Some(domain_name) = domain {
         sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
             "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
-             JOIN kb_domains d ON d.id = r.domain_id WHERE d.name = $1 ORDER BY r.title",
+             JOIN kb_domains d ON d.id = r.domain_id WHERE d.name = $1
+             ORDER BY r.base_title, r.chunk_index",
         )
         .bind(domain_name)
         .fetch_all(&state.db)
@@ -144,7 +145,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
     } else {
         sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
             "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
-             JOIN kb_domains d ON d.id = r.domain_id ORDER BY d.name, r.title",
+             JOIN kb_domains d ON d.id = r.domain_id
+             ORDER BY d.name, r.base_title, r.chunk_index",
         )
         .fetch_all(&state.db)
         .await
@@ -303,11 +305,13 @@ async fn finish_record_sync(
 
         let id = Uuid::new_v4();
         let result = sqlx::query(
-            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO kb_records (id, domain_id, title, base_title, chunk_index, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(id)
         .bind(domain_id)
         .bind(&chunk_title)
+        .bind(&title)
+        .bind((i + 1) as i32)
         .bind(&filename)
         .bind(chunk)
         .bind(embedding)
@@ -383,11 +387,13 @@ async fn run_ingest_job(
 
         let record_id = Uuid::new_v4();
         let insert_result = sqlx::query(
-            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO kb_records (id, domain_id, title, base_title, chunk_index, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(record_id)
         .bind(domain_id)
         .bind(&chunk_title)
+        .bind(&title)
+        .bind((i + 1) as i32)
         .bind(&filename)
         .bind(chunk)
         .bind(embedding)
@@ -678,10 +684,11 @@ impl KnowledgeMcp {
 
         let id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, NULL, $4, $5)",
+            "INSERT INTO kb_records (id, domain_id, title, base_title, filename, content, embedding) VALUES ($1, $2, $3, $4, NULL, $5, $6)",
         )
         .bind(id)
         .bind(domain_id)
+        .bind(&req.title)
         .bind(&req.title)
         .bind(&req.content)
         .bind(embedding)
