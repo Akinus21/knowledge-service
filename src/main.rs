@@ -175,6 +175,7 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut extension: Option<String> = None;
     let mut raw_text: Option<String> = None;
+    let mut html: Option<String> = None;
 
     loop {
         let field = match multipart.next_field().await {
@@ -189,6 +190,7 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
             Some("domain") => domain_name = field.text().await.ok(),
             Some("title") => title = field.text().await.ok(),
             Some("text") => raw_text = field.text().await.ok(),
+            Some("html") => html = field.text().await.ok(),
             Some("file") => {
                 filename = field.file_name().map(|s| s.to_string());
                 extension = filename
@@ -219,6 +221,39 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
         tracing::warn!("create_record: domain '{domain_name}' does not exist");
         return err_json(StatusCode::BAD_REQUEST, format!("domain '{domain_name}' does not exist — create it first"));
     };
+
+    // Rich text from the "Paste text directly" editor always goes through
+    // the async job path, even if it turns out to contain no images -
+    // simpler to have one consistent path than to sniff content first, and
+    // the overhead of an unnecessary job row for plain formatted text is
+    // negligible.
+    if let Some(html_content) = html {
+        tracing::info!("create_record: received rich-text submission ({} chars of HTML)", html_content.len());
+
+        let job_id = Uuid::new_v4();
+        let insert_job = sqlx::query(
+            "INSERT INTO kb_jobs (id, status, title, domain) VALUES ($1, 'processing', $2, $3)",
+        )
+        .bind(job_id)
+        .bind(&title)
+        .bind(&domain_name)
+        .execute(&state.db)
+        .await;
+
+        if let Err(e) = insert_job {
+            tracing::error!("create_record: failed to create job row: {e}");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
+        }
+
+        tracing::info!("create_record: job {job_id} created for rich-text '{title}', processing in background");
+
+        let state = state.clone();
+        tokio::spawn(async move {
+            run_rich_text_job(state, job_id, domain_id, title, html_content).await;
+        });
+
+        return (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response();
+    }
 
     // Plain text (pasted or .txt/.md) is fast enough to stay synchronous —
     // no vision pipeline involved, no risk of a proxy timeout.
@@ -364,8 +399,53 @@ async fn run_ingest_job(
         }
     };
 
+    finish_job_with_content(state, job_id, domain_id, title, filename, content).await;
+}
+
+/// Background task for a rich-text ("Paste text directly") submission that
+/// contains embedded images. Runs each image through the vision model,
+/// then shares the same chunk/embed/insert tail as file uploads.
+async fn run_rich_text_job(
+    state: Arc<AppState>,
+    job_id: Uuid,
+    domain_id: Uuid,
+    title: String,
+    html: String,
+) {
+    tracing::info!("run_rich_text_job: job {job_id} processing rich text for '{title}'");
+
+    let content = match core::process_rich_html(&state, &html).await {
+        Ok(text) => {
+            tracing::info!("run_rich_text_job: job {job_id} processing succeeded ({} chars)", text.len());
+            text
+        }
+        Err(e) => {
+            tracing::error!("run_rich_text_job: job {job_id} FAILED: {e}");
+            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("rich text processing failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+            return;
+        }
+    };
+
+    finish_job_with_content(state, job_id, domain_id, title, None, content).await;
+}
+
+/// Shared tail for any background job: chunk the final plain-text content,
+/// embed and insert each chunk as its own record, then update the job row
+/// with the outcome. Used by both file-upload jobs and rich-text jobs.
+async fn finish_job_with_content(
+    state: Arc<AppState>,
+    job_id: Uuid,
+    domain_id: Uuid,
+    title: String,
+    filename: Option<String>,
+    content: String,
+) {
     let chunks = core::chunk_content(&content);
-    tracing::info!("run_ingest_job: job {job_id} split into {} chunk(s)", chunks.len());
+    tracing::info!("finish_job_with_content: job {job_id} split into {} chunk(s)", chunks.len());
 
     let mut first_record_id: Option<Uuid> = None;
     let mut inserted = 0;
@@ -380,7 +460,7 @@ async fn run_ingest_job(
         let embedding = match core::embed_text(&state, chunk).await {
             Ok(e) => e,
             Err(e) => {
-                tracing::error!("run_ingest_job: job {job_id} embedding FAILED for chunk {}: {e}", i + 1);
+                tracing::error!("finish_job_with_content: job {job_id} embedding FAILED for chunk {}: {e}", i + 1);
                 continue; // keep whatever chunks succeed rather than failing the whole job
             }
         };
@@ -407,12 +487,12 @@ async fn run_ingest_job(
                 }
                 inserted += 1;
             }
-            Err(e) => tracing::error!("run_ingest_job: job {job_id} DB insert FAILED for chunk {}: {e}", i + 1),
+            Err(e) => tracing::error!("finish_job_with_content: job {job_id} DB insert FAILED for chunk {}: {e}", i + 1),
         }
     }
 
     if inserted == 0 {
-        tracing::error!("run_ingest_job: job {job_id} FAILED - no chunks succeeded");
+        tracing::error!("finish_job_with_content: job {job_id} FAILED - no chunks succeeded");
         let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
             .bind("all chunks failed (embedding or insert errors on every chunk)")
             .bind(job_id)
@@ -421,7 +501,7 @@ async fn run_ingest_job(
         return;
     }
 
-    tracing::info!("run_ingest_job: job {job_id} SUCCESS, {inserted}/{} chunks ({} chars total)", chunks.len(), content.len());
+    tracing::info!("finish_job_with_content: job {job_id} SUCCESS, {inserted}/{} chunks ({} chars total)", chunks.len(), content.len());
     let _ = sqlx::query(
         "UPDATE kb_jobs SET status = 'done', record_id = $1, content_length = $2, chunks_created = $3, updated_at = now() WHERE id = $4",
     )
@@ -771,7 +851,7 @@ async function populateDomainSelect(selectId, includeAllOption) {
 }
 "#;
 
-fn page_shell(active: &str, title: &str, body: &str, script: &str) -> String {
+fn page_shell(active: &str, title: &str, body: &str, script: &str, extra_head: &str) -> String {
     let nav_link = |path: &str, label: &str| {
         let cls = if active == path { "active" } else { "" };
         format!(r#"<a href="{path}" class="{cls}">{label}</a>"#)
@@ -784,6 +864,7 @@ fn page_shell(active: &str, title: &str, body: &str, script: &str) -> String {
 <meta charset="utf-8">
 <title>{title} — Knowledge Service</title>
 <style>{SHARED_CSS}</style>
+{extra_head}
 </head>
 <body>
 <nav>
@@ -848,7 +929,7 @@ async function doSearch() {
 }
 "#;
 
-    Html(page_shell("/", "Search", body, script))
+    Html(page_shell("/", "Search", body, script, ""))
 }
 
 // ---------- Page 2: Knowledge Base (grouped by domain) ----------
@@ -916,7 +997,7 @@ async function toggleContent(id) {
 }
 "#;
 
-    Html(page_shell("/kb", "Knowledge Base", body, script))
+    Html(page_shell("/kb", "Knowledge Base", body, script, ""))
 }
 
 // ---------- Page 3: Manage ----------
@@ -938,8 +1019,9 @@ async fn manage_page() -> Html<String> {
   <select id="uploadDomain"></select>
 
   <h3>Paste text directly</h3>
+  <p class="subtext" style="margin-top:0;">Rich text and images supported — pasted or inserted images are run through the same vision pipeline as uploaded documents, so their content becomes searchable too.</p>
   <input type="text" id="recordTitle" placeholder="Title">
-  <textarea id="recordText" rows="4" placeholder="Paste text content..."></textarea>
+  <div id="recordEditor" style="background:#161616;border:1px solid #333;border-top:none;min-height:160px;margin-bottom:0.6rem;color:#eee;"></div>
   <button onclick="createTextRecord()">Add Record</button>
   <div id="textUploadStatus" style="margin-top:0.5rem;font-size:0.85rem;"></div>
 
@@ -1000,27 +1082,53 @@ async function deleteDomain(id, name) {
   populateDomainSelect('filterDomain', true).then(loadRecords);
 }
 
+const quill = new Quill('#recordEditor', {
+  theme: 'snow',
+  placeholder: 'Type or paste content here — formatting and images are supported.',
+  modules: {
+    toolbar: [
+      [{ header: [1, 2, 3, false] }],
+      ['bold', 'italic', 'underline'],
+      [{ list: 'ordered' }, { list: 'bullet' }],
+      ['image', 'link'],
+      ['clean']
+    ]
+  }
+});
+
 async function createTextRecord() {
   const domain = document.getElementById('uploadDomain').value;
   const title = document.getElementById('recordTitle').value.trim();
-  const text = document.getElementById('recordText').value;
+  const html = quill.root.innerHTML;
+  const isEmpty = quill.getText().trim().length === 0 && !html.includes('<img');
   const status = document.getElementById('textUploadStatus');
   if (!domain || !title) { alert('Domain and title are required.'); return; }
-  if (!text.trim()) { alert('Enter some text.'); return; }
+  if (isEmpty) { alert('Enter some content.'); return; }
 
   const form = new FormData();
   form.append('domain', domain);
   form.append('title', title);
-  form.append('text', text);
+  form.append('html', html);
   status.textContent = 'Uploading...';
 
   try {
     const res = await fetch('/api/records', { method: 'POST', body: form });
     const data = await res.json();
     if (!res.ok || data.ok === false) { status.textContent = 'Failed: ' + JSON.stringify(data); return; }
-    status.textContent = `Added (${data.content_length} chars).`;
+
+    if (data.job_id) {
+      // Images (if any) go through the vision pipeline in the background —
+      // reuse the same polling logic already built for file uploads.
+      const fakeLine = { textContent: '', style: {} };
+      status.textContent = 'Processing (this can take a while if images were included)...';
+      await pollJob(data.job_id, fakeLine, title);
+      status.textContent = fakeLine.textContent.replace('✓', 'Added:').replace('✗', 'Failed:');
+    } else {
+      status.textContent = `Added (${data.content_length} chars).`;
+    }
+
     document.getElementById('recordTitle').value = '';
-    document.getElementById('recordText').value = '';
+    quill.setContents([]);
     loadRecords();
   } catch (e) {
     status.textContent = 'Failed: ' + e;
@@ -1136,5 +1244,15 @@ async function deleteRecord(id) {
 }
 "#;
 
-    Html(page_shell("/manage", "Manage", body, script))
+    let extra_head = r#"<link href="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.snow.css" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
+<style>
+  .ql-toolbar.ql-snow { background: #1a1a1a; border-color: #333 !important; }
+  .ql-container.ql-snow { border-color: #333 !important; }
+  .ql-snow .ql-stroke { stroke: #aaa; }
+  .ql-snow .ql-fill { fill: #aaa; }
+  .ql-snow .ql-picker { color: #aaa; }
+  .ql-editor { min-height: 160px; }
+</style>"#;
+    Html(page_shell("/manage", "Manage", body, script, extra_head))
 }
