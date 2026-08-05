@@ -35,6 +35,7 @@ async fn main() -> Result<()> {
         vision_model: std::env::var("VISION_MODEL").unwrap_or_else(|_| "gemma4:cloud".to_string()),
         soffice_path: std::env::var("SOFFICE_PATH").unwrap_or_else(|_| "soffice".to_string()),
         max_pages: std::env::var("MAX_PAGES").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
+        vision_concurrency: std::env::var("VISION_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
     };
 
     let state = Arc::new(AppState {
