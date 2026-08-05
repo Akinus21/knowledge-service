@@ -184,15 +184,22 @@ pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::V
 /// consumer downstream of this (search, any LibreChat agent) only ever
 /// sees the resulting text description, never the image itself.
 pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page_num: usize) -> Result<String> {
-    let prompt = "Describe this document page in detail for someone who cannot see it. \
+    describe_image_labeled(state, page_b64_png, page_num, "Page").await
+}
+
+/// Same as describe_page_image, but with a configurable label so callers
+/// outside the document-rendering pipeline (e.g. standalone images embedded
+/// in a rich-text paste) don't get mislabeled as "Page N".
+pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num: usize, label: &str) -> Result<String> {
+    let prompt = "Describe this image in detail for someone who cannot see it. \
         Transcribe all visible text verbatim. If there is a diagram, chart, or figure, \
         describe its structure explicitly: what shapes/elements are present, how they \
         are connected or arranged, any labels, and what the diagram appears to represent. \
         If there is a table, describe its structure and content. Be thorough - this \
-        description is the only record of this page's visual content that will exist.";
+        description is the only record of this image's visual content that will exist.";
 
     let started = std::time::Instant::now();
-    tracing::info!("describe_page_image: page {page_num} starting vision call");
+    tracing::info!("describe_image_labeled: {label} {num} starting vision call");
 
     const MAX_RETRIES: u32 = 4;
     let mut last_err = None;
@@ -200,7 +207,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
     for attempt in 0..=MAX_RETRIES {
         if attempt > 0 {
             let wait = std::time::Duration::from_secs(1 << (attempt - 1));
-            tracing::warn!("describe_page_image: page {page_num} rate-limited, retrying in {}s (attempt {attempt}/{MAX_RETRIES})", wait.as_secs());
+            tracing::warn!("describe_image_labeled: {label} {num} rate-limited, retrying in {}s (attempt {attempt}/{MAX_RETRIES})", wait.as_secs());
             tokio::time::sleep(wait).await;
         }
 
@@ -210,7 +217,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
             .json(&json!({
                 "model": state.config.vision_model,
                 "prompt": prompt,
-                "images": [page_b64_png],
+                "images": [image_b64],
                 "stream": false
             }))
             .send()
@@ -218,7 +225,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!("describe_page_image: page {page_num} request FAILED after {:.1}s: {e}", started.elapsed().as_secs_f32());
+                tracing::error!("describe_image_labeled: {label} {num} request FAILED after {:.1}s: {e}", started.elapsed().as_secs_f32());
                 return Err(e.into());
             }
         };
@@ -231,8 +238,8 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            tracing::error!("describe_page_image: page {page_num} FAILED after {:.1}s: {status}: {body}", started.elapsed().as_secs_f32());
-            return Err(anyhow!("vision request failed for page {page_num} ({status}): {body}"));
+            tracing::error!("describe_image_labeled: {label} {num} FAILED after {:.1}s: {status}: {body}", started.elapsed().as_secs_f32());
+            return Err(anyhow!("vision request failed for {label} {num} ({status}): {body}"));
         }
 
         let body: Value = resp.json().await?;
@@ -241,11 +248,11 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("vision response had no 'response' field: {body}"))?;
 
-        tracing::info!("describe_page_image: page {page_num} finished in {:.1}s", started.elapsed().as_secs_f32());
-        return Ok(format!("--- Page {page_num} ---\n{description}"));
+        tracing::info!("describe_image_labeled: {label} {num} finished in {:.1}s", started.elapsed().as_secs_f32());
+        return Ok(format!("--- {label} {num} ---\n{description}"));
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow!("vision request for page {page_num} failed after {MAX_RETRIES} retries")))
+    Err(last_err.unwrap_or_else(|| anyhow!("vision request for {label} {num} failed after {MAX_RETRIES} retries")))
 }
 
 /// Renders a document's pages as PNG images using LibreOffice + Poppler,
@@ -424,4 +431,65 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
         full_text.push_str("\n\n");
     }
     Ok(full_text)
+}
+
+/// Processes rich-text HTML from the editor: finds every embedded base64
+/// image, runs each through the vision model to get a searchable text
+/// description (replacing the image in place), then strips remaining HTML
+/// down to clean, structure-preserving plain text. This is what makes a
+/// pasted image in a manual note just as searchable as an uploaded
+/// document's diagrams - same vision pipeline, just a different source.
+pub async fn process_rich_html(state: &Arc<AppState>, html: &str) -> Result<String> {
+    let img_re = regex::Regex::new(
+        r#"<img[^>]*src="data:image/(?:png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=]+)"[^>]*>"#,
+    )?;
+
+    let mut result = String::new();
+    let mut last_end = 0;
+    let mut image_num = 0;
+
+    for cap in img_re.captures_iter(html) {
+        let whole_match = cap.get(0).unwrap();
+        result.push_str(&html[last_end..whole_match.start()]);
+
+        image_num += 1;
+        let b64_data = cap.get(1).unwrap().as_str();
+        tracing::info!("process_rich_html: describing embedded image {image_num}");
+        match describe_image_labeled(state, b64_data, image_num, "Image").await {
+            Ok(desc) => {
+                result.push('\n');
+                result.push_str(&desc);
+                result.push('\n');
+            }
+            Err(e) => {
+                tracing::warn!("process_rich_html: failed to describe embedded image {image_num}: {e}");
+                result.push_str(&format!("\n[Image {image_num}: description unavailable - {e}]\n"));
+            }
+        }
+
+        last_end = whole_match.end();
+    }
+    result.push_str(&html[last_end..]);
+
+    // Turn common block-level HTML into newlines so paragraph/list
+    // structure survives as plain text, then strip whatever tags remain.
+    let block_re = regex::Regex::new(r"(?i)</(p|div|li|h[1-6])\s*>|<br\s*/?>")?;
+    let with_breaks = block_re.replace_all(&result, "\n");
+    let tag_re = regex::Regex::new(r"<[^>]+>")?;
+    let plain = tag_re.replace_all(&with_breaks, "");
+
+    // The tag stripping above tends to leave runs of blank lines - collapse them.
+    let collapse_re = regex::Regex::new(r"\n{3,}")?;
+    let cleaned = collapse_re.replace_all(&plain, "\n\n");
+
+    // Decode basic HTML entities Quill commonly emits.
+    let cleaned = cleaned
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+
+    Ok(cleaned.trim().to_string())
 }
