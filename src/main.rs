@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
         .route("/api/domains", get(list_domains).post(create_domain))
         .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
+        .route("/api/jobs/:id", get(get_job))
         .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
         .nest_service("/mcp", mcp_service)
@@ -217,34 +218,69 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
         return err_json(StatusCode::BAD_REQUEST, format!("domain '{domain_name}' does not exist — create it first"));
     };
 
-    // Determine the content text: either raw pasted text, or run the
-    // vision-ingestion pipeline for an uploaded office document.
-    let content = if let Some(text) = raw_text {
+    // Plain text (pasted or .txt/.md) is fast enough to stay synchronous —
+    // no vision pipeline involved, no risk of a proxy timeout.
+    if let Some(text) = raw_text {
         tracing::info!("create_record: using raw pasted text ({} chars)", text.len());
-        text
-    } else if let (Some(bytes), Some(ext)) = (&file_bytes, &extension) {
+        return finish_record_sync(&state, domain_id, title, filename, text).await;
+    }
+    if let (Some(bytes), Some(ext)) = (&file_bytes, &extension) {
         if ext == "txt" || ext == "md" {
-            String::from_utf8_lossy(bytes).to_string()
-        } else {
-            tracing::info!("create_record: starting vision ingestion pipeline for '{title}' ({ext})");
-            match core::ingest_document_to_text(&state, bytes, ext).await {
-                Ok(text) => {
-                    tracing::info!("create_record: vision ingestion succeeded for '{title}' ({} chars extracted)", text.len());
-                    text
-                }
-                Err(e) => {
-                    tracing::error!("create_record: vision ingestion FAILED for '{title}': {e}");
-                    return err_json(StatusCode::BAD_GATEWAY, format!("document ingestion failed: {e}"));
-                }
-            }
+            let text = String::from_utf8_lossy(bytes).to_string();
+            return finish_record_sync(&state, domain_id, title, filename, text).await;
         }
-    } else {
-        tracing::warn!("create_record: neither text nor file provided");
-        return err_json(StatusCode::BAD_REQUEST, "either 'text' or 'file' must be provided");
-    };
 
+        // Anything requiring the vision pipeline (LibreOffice conversion +
+        // per-page vision calls) can genuinely take minutes for a large
+        // document — long enough to exceed proxy timeouts regardless of how
+        // generously configured, including Cloudflare's hard, non-
+        // configurable ~100s cap on proxied requests. Instead of blocking
+        // this HTTP response on that whole pipeline, kick it off as a
+        // background job and return immediately; the frontend polls
+        // /api/jobs/:id for status. No request is ever held open long
+        // enough for any proxy, anywhere, to time it out.
+        let job_id = Uuid::new_v4();
+        let insert_job = sqlx::query(
+            "INSERT INTO kb_jobs (id, status, title, domain) VALUES ($1, 'processing', $2, $3)",
+        )
+        .bind(job_id)
+        .bind(&title)
+        .bind(&domain_name)
+        .execute(&state.db)
+        .await;
+
+        if let Err(e) = insert_job {
+            tracing::error!("create_record: failed to create job row: {e}");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
+        }
+
+        tracing::info!("create_record: job {job_id} created for '{title}', processing in background");
+
+        let state = state.clone();
+        let bytes = bytes.clone();
+        let ext = ext.clone();
+        let filename = filename.clone();
+        tokio::spawn(async move {
+            run_ingest_job(state, job_id, domain_id, title, filename, bytes, ext).await;
+        });
+
+        return (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response();
+    }
+
+    tracing::warn!("create_record: neither text nor file provided");
+    err_json(StatusCode::BAD_REQUEST, "either 'text' or 'file' must be provided")
+}
+
+/// Shared tail for the synchronous (text) path: embed + insert + respond.
+async fn finish_record_sync(
+    state: &Arc<AppState>,
+    domain_id: Uuid,
+    title: String,
+    filename: Option<String>,
+    content: String,
+) -> axum::response::Response {
     tracing::info!("create_record: embedding content for '{title}'");
-    let embedding = match core::embed_text(&state, &content).await {
+    let embedding = match core::embed_text(state, &content).await {
         Ok(e) => e,
         Err(e) => {
             tracing::error!("create_record: embedding FAILED for '{title}': {e}");
@@ -274,6 +310,109 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
             tracing::error!("create_record: DB insert FAILED for '{title}': {e}");
             err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("insert failed: {e}"))
         }
+    }
+}
+
+/// Background task: runs the full vision-ingestion pipeline for a file
+/// upload, then updates the job row with the result. Never blocks any
+/// HTTP request — errors here are recorded on the job row, not returned
+/// to any caller directly, since the caller has already gotten its
+/// response and moved on to polling.
+async fn run_ingest_job(
+    state: Arc<AppState>,
+    job_id: Uuid,
+    domain_id: Uuid,
+    title: String,
+    filename: Option<String>,
+    bytes: Vec<u8>,
+    ext: String,
+) {
+    tracing::info!("run_ingest_job: job {job_id} starting vision ingestion for '{title}' ({ext})");
+
+    let content = match core::ingest_document_to_text(&state, &bytes, &ext).await {
+        Ok(text) => {
+            tracing::info!("run_ingest_job: job {job_id} vision ingestion succeeded ({} chars)", text.len());
+            text
+        }
+        Err(e) => {
+            tracing::error!("run_ingest_job: job {job_id} vision ingestion FAILED: {e}");
+            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("document ingestion failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+            return;
+        }
+    };
+
+    let embedding = match core::embed_text(&state, &content).await {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!("run_ingest_job: job {job_id} embedding FAILED: {e}");
+            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("embedding failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+            return;
+        }
+    };
+
+    let record_id = Uuid::new_v4();
+    let insert_result = sqlx::query(
+        "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(record_id)
+    .bind(domain_id)
+    .bind(&title)
+    .bind(&filename)
+    .bind(&content)
+    .bind(embedding)
+    .execute(&state.db)
+    .await;
+
+    match insert_result {
+        Ok(_) => {
+            tracing::info!("run_ingest_job: job {job_id} SUCCESS, record {record_id} ({} chars)", content.len());
+            let _ = sqlx::query(
+                "UPDATE kb_jobs SET status = 'done', record_id = $1, content_length = $2, updated_at = now() WHERE id = $3",
+            )
+            .bind(record_id)
+            .bind(content.len() as i32)
+            .bind(job_id)
+            .execute(&state.db)
+            .await;
+        }
+        Err(e) => {
+            tracing::error!("run_ingest_job: job {job_id} DB insert FAILED: {e}");
+            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("insert failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+        }
+    }
+}
+
+async fn get_job(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> impl IntoResponse {
+    let row = sqlx::query_as::<_, (String, String, Option<Uuid>, Option<i32>, Option<String>)>(
+        "SELECT status, title, record_id, content_length, error FROM kb_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await;
+
+    match row {
+        Ok(Some((status, title, record_id, content_length, error))) => Json(json!({
+            "status": status,
+            "title": title,
+            "record_id": record_id,
+            "content_length": content_length,
+            "error": error,
+        }))
+        .into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "job not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
     }
 }
 
@@ -852,16 +991,50 @@ function titleFromFilename(filename) {
   return idx > 0 ? filename.slice(0, idx) : filename;
 }
 
+async function pollJob(jobId, line, filename) {
+  const startedAt = Date.now();
+  while (true) {
+    await new Promise(r => setTimeout(r, 3000));
+    const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      const data = await res.json();
+      if (!res.ok) {
+        line.textContent = `✗ ${filename}: ${JSON.stringify(data)}`;
+        line.style.color = '#e57373';
+        return;
+      }
+      if (data.status === 'processing') {
+        line.textContent = `⏳ ${filename}: processing (${elapsed}s)...`;
+        continue;
+      }
+      if (data.status === 'done') {
+        line.textContent = `✓ ${filename} (${data.content_length} chars extracted, ${elapsed}s)`;
+        line.style.color = '#81c784';
+        return;
+      }
+      // failed
+      line.textContent = `✗ ${filename}: ${data.error}`;
+      line.style.color = '#e57373';
+      return;
+    } catch (e) {
+      line.textContent = `⏳ ${filename}: still processing (${elapsed}s, poll failed: ${e})...`;
+    }
+  }
+}
+
 async function uploadFilesBulk(files) {
   const domain = document.getElementById('uploadDomain').value;
   const log = document.getElementById('fileUploadLog');
   if (!domain) { alert('Select a domain first.'); return; }
   if (!files || files.length === 0) return;
 
+  const pollPromises = [];
+
   for (const file of files) {
     const line = document.createElement('div');
     line.className = 'log-line';
-    line.textContent = `Processing ${file.name}...`;
+    line.textContent = `Uploading ${file.name}...`;
     log.prepend(line);
 
     const form = new FormData();
@@ -872,18 +1045,27 @@ async function uploadFilesBulk(files) {
     try {
       const res = await fetch('/api/records', { method: 'POST', body: form });
       const data = await res.json();
-      if (res.ok && data.ok !== false) {
-        line.textContent = `✓ ${file.name} (${data.content_length} chars extracted)`;
-        line.style.color = '#81c784';
-      } else {
+      if (!res.ok || data.ok === false) {
         line.textContent = `✗ ${file.name}: ${JSON.stringify(data)}`;
         line.style.color = '#e57373';
+        continue;
+      }
+      if (data.job_id) {
+        // Slow (vision) path — background job, poll for completion.
+        // Fired without awaiting here so multiple files' jobs run/poll concurrently.
+        pollPromises.push(pollJob(data.job_id, line, file.name));
+      } else {
+        // Fast (txt/md) path — already finished synchronously.
+        line.textContent = `✓ ${file.name} (${data.content_length} chars extracted)`;
+        line.style.color = '#81c784';
       }
     } catch (e) {
       line.textContent = `✗ ${file.name}: ${e}`;
       line.style.color = '#e57373';
     }
   }
+
+  await Promise.all(pollPromises);
   loadRecords();
 }
 
