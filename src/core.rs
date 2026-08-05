@@ -100,6 +100,9 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         If there is a table, describe its structure and content. Be thorough - this \
         description is the only record of this page's visual content that will exist.";
 
+    let started = std::time::Instant::now();
+    tracing::info!("describe_page_image: page {page_num} starting vision call");
+
     const MAX_RETRIES: u32 = 4;
     let mut last_err = None;
 
@@ -110,7 +113,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
             tokio::time::sleep(wait).await;
         }
 
-        let resp = state
+        let resp = match state
             .client
             .post(format!("{}/api/generate", state.config.ollama_url))
             .json(&json!({
@@ -120,7 +123,14 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
                 "stream": false
             }))
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("describe_page_image: page {page_num} request FAILED after {:.1}s: {e}", started.elapsed().as_secs_f32());
+                return Err(e.into());
+            }
+        };
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             last_err = Some(anyhow!("rate limited (429)"));
@@ -130,6 +140,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            tracing::error!("describe_page_image: page {page_num} FAILED after {:.1}s: {status}: {body}", started.elapsed().as_secs_f32());
             return Err(anyhow!("vision request failed for page {page_num} ({status}): {body}"));
         }
 
@@ -139,6 +150,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("vision response had no 'response' field: {body}"))?;
 
+        tracing::info!("describe_page_image: page {page_num} finished in {:.1}s", started.elapsed().as_secs_f32());
         return Ok(format!("--- Page {page_num} ---\n{description}"));
     }
 
