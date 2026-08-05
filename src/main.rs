@@ -279,38 +279,53 @@ async fn finish_record_sync(
     filename: Option<String>,
     content: String,
 ) -> axum::response::Response {
-    tracing::info!("create_record: embedding content for '{title}'");
-    let embedding = match core::embed_text(state, &content).await {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!("create_record: embedding FAILED for '{title}': {e}");
-            return err_json(StatusCode::BAD_GATEWAY, format!("embedding failed: {e}"));
-        }
-    };
+    let chunks = core::chunk_content(&content);
+    tracing::info!("create_record: '{title}' split into {} chunk(s)", chunks.len());
 
-    let id = Uuid::new_v4();
-    let result = sqlx::query(
-        "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(domain_id)
-    .bind(&title)
-    .bind(&filename)
-    .bind(&content)
-    .bind(embedding)
-    .execute(&state.db)
-    .await;
+    let mut inserted = 0;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let chunk_title = if chunks.len() > 1 {
+            format!("{title} (part {}/{})", i + 1, chunks.len())
+        } else {
+            title.clone()
+        };
 
-    match result {
-        Ok(_) => {
-            tracing::info!("create_record: SUCCESS for '{title}' ({} chars)", content.len());
-            Json(json!({ "ok": true, "id": id, "title": title, "content_length": content.len() })).into_response()
-        }
-        Err(e) => {
-            tracing::error!("create_record: DB insert FAILED for '{title}': {e}");
-            err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("insert failed: {e}"))
+        let embedding = match core::embed_text(state, chunk).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!("create_record: embedding FAILED for '{chunk_title}': {e}");
+                if inserted == 0 {
+                    return err_json(StatusCode::BAD_GATEWAY, format!("embedding failed: {e}"));
+                }
+                continue; // partial success is still useful — keep the chunks that worked
+            }
+        };
+
+        let id = Uuid::new_v4();
+        let result = sqlx::query(
+            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(domain_id)
+        .bind(&chunk_title)
+        .bind(&filename)
+        .bind(chunk)
+        .bind(embedding)
+        .execute(&state.db)
+        .await;
+
+        match result {
+            Ok(_) => inserted += 1,
+            Err(e) => tracing::error!("create_record: DB insert FAILED for '{chunk_title}': {e}"),
         }
     }
+
+    if inserted == 0 {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "all chunks failed to insert");
+    }
+
+    tracing::info!("create_record: SUCCESS for '{title}' ({inserted}/{} chunks, {} chars total)", chunks.len(), content.len());
+    Json(json!({ "ok": true, "title": title, "content_length": content.len(), "chunks": inserted })).into_response()
 }
 
 /// Background task: runs the full vision-ingestion pipeline for a file
@@ -345,69 +360,88 @@ async fn run_ingest_job(
         }
     };
 
-    let embedding = match core::embed_text(&state, &content).await {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!("run_ingest_job: job {job_id} embedding FAILED: {e}");
-            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
-                .bind(format!("embedding failed: {e}"))
-                .bind(job_id)
-                .execute(&state.db)
-                .await;
-            return;
+    let chunks = core::chunk_content(&content);
+    tracing::info!("run_ingest_job: job {job_id} split into {} chunk(s)", chunks.len());
+
+    let mut first_record_id: Option<Uuid> = None;
+    let mut inserted = 0;
+
+    for (i, chunk) in chunks.iter().enumerate() {
+        let chunk_title = if chunks.len() > 1 {
+            format!("{title} (part {}/{})", i + 1, chunks.len())
+        } else {
+            title.clone()
+        };
+
+        let embedding = match core::embed_text(&state, chunk).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!("run_ingest_job: job {job_id} embedding FAILED for chunk {}: {e}", i + 1);
+                continue; // keep whatever chunks succeed rather than failing the whole job
+            }
+        };
+
+        let record_id = Uuid::new_v4();
+        let insert_result = sqlx::query(
+            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(record_id)
+        .bind(domain_id)
+        .bind(&chunk_title)
+        .bind(&filename)
+        .bind(chunk)
+        .bind(embedding)
+        .execute(&state.db)
+        .await;
+
+        match insert_result {
+            Ok(_) => {
+                if first_record_id.is_none() {
+                    first_record_id = Some(record_id);
+                }
+                inserted += 1;
+            }
+            Err(e) => tracing::error!("run_ingest_job: job {job_id} DB insert FAILED for chunk {}: {e}", i + 1),
         }
-    };
+    }
 
-    let record_id = Uuid::new_v4();
-    let insert_result = sqlx::query(
-        "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(record_id)
-    .bind(domain_id)
-    .bind(&title)
-    .bind(&filename)
-    .bind(&content)
-    .bind(embedding)
-    .execute(&state.db)
-    .await;
-
-    match insert_result {
-        Ok(_) => {
-            tracing::info!("run_ingest_job: job {job_id} SUCCESS, record {record_id} ({} chars)", content.len());
-            let _ = sqlx::query(
-                "UPDATE kb_jobs SET status = 'done', record_id = $1, content_length = $2, updated_at = now() WHERE id = $3",
-            )
-            .bind(record_id)
-            .bind(content.len() as i32)
+    if inserted == 0 {
+        tracing::error!("run_ingest_job: job {job_id} FAILED - no chunks succeeded");
+        let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+            .bind("all chunks failed (embedding or insert errors on every chunk)")
             .bind(job_id)
             .execute(&state.db)
             .await;
-        }
-        Err(e) => {
-            tracing::error!("run_ingest_job: job {job_id} DB insert FAILED: {e}");
-            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
-                .bind(format!("insert failed: {e}"))
-                .bind(job_id)
-                .execute(&state.db)
-                .await;
-        }
+        return;
     }
+
+    tracing::info!("run_ingest_job: job {job_id} SUCCESS, {inserted}/{} chunks ({} chars total)", chunks.len(), content.len());
+    let _ = sqlx::query(
+        "UPDATE kb_jobs SET status = 'done', record_id = $1, content_length = $2, chunks_created = $3, updated_at = now() WHERE id = $4",
+    )
+    .bind(first_record_id)
+    .bind(content.len() as i32)
+    .bind(inserted)
+    .bind(job_id)
+    .execute(&state.db)
+    .await;
 }
 
 async fn get_job(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> impl IntoResponse {
-    let row = sqlx::query_as::<_, (String, String, Option<Uuid>, Option<i32>, Option<String>)>(
-        "SELECT status, title, record_id, content_length, error FROM kb_jobs WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, String, Option<Uuid>, Option<i32>, Option<i32>, Option<String>)>(
+        "SELECT status, title, record_id, content_length, chunks_created, error FROM kb_jobs WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await;
 
     match row {
-        Ok(Some((status, title, record_id, content_length, error))) => Json(json!({
+        Ok(Some((status, title, record_id, content_length, chunks_created, error))) => Json(json!({
             "status": status,
             "title": title,
             "record_id": record_id,
             "content_length": content_length,
+            "chunks_created": chunks_created,
             "error": error,
         }))
         .into_response(),
@@ -1009,7 +1043,8 @@ async function pollJob(jobId, line, filename) {
         continue;
       }
       if (data.status === 'done') {
-        line.textContent = `✓ ${filename} (${data.content_length} chars extracted, ${elapsed}s)`;
+        const chunkNote = data.chunks_created > 1 ? `, ${data.chunks_created} chunks` : '';
+        line.textContent = `✓ ${filename} (${data.content_length} chars extracted${chunkNote}, ${elapsed}s)`;
         line.style.color = '#81c784';
         return;
       }
