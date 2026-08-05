@@ -9,6 +9,7 @@ use axum::{
     Router,
 };
 use core::{AppState, Config};
+use rmcp::schemars;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use std::collections::HashMap;
