@@ -213,7 +213,7 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 /// document processed one vision call at a time can easily take minutes,
 /// which is long enough to exceed most reverse-proxy timeouts (and, on
 /// Cloudflare free/pro tiers, a hard ~100s limit no server-side config can
-/// override). Concurrency turns "N pages × per-page time" into roughly
+/// override). Concurrency turns "N pages x per-page time" into roughly
 /// "the slowest single page's time," which is the fix that actually
 /// matters here, not a longer timeout tolerating a slow sequential process.
 pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], extension: &str) -> Result<String> {
