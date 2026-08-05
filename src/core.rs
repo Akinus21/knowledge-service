@@ -208,11 +208,28 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 /// Full ingestion pipeline for an office document: render pages, describe
 /// each via vision, concatenate into one text blob. Vision runs exactly
 /// once per page, ever — this cost is paid at ingestion time only.
+///
+/// Pages are described CONCURRENTLY, not sequentially — a multi-page
+/// document processed one vision call at a time can easily take minutes,
+/// which is long enough to exceed most reverse-proxy timeouts (and, on
+/// Cloudflare free/pro tiers, a hard ~100s limit no server-side config can
+/// override). Concurrency turns "N pages × per-page time" into roughly
+/// "the slowest single page's time," which is the fix that actually
+/// matters here, not a longer timeout tolerating a slow sequential process.
 pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], extension: &str) -> Result<String> {
     let pages = render_document_pages(state, doc_bytes, extension).await?;
+
+    let futures = pages.iter().enumerate().map(|(i, page_b64)| {
+        describe_page_image(state, page_b64, i + 1)
+    });
+
+    let results = futures::future::join_all(futures).await;
+
+    // Preserve page order even though calls completed concurrently —
+    // join_all already returns results in the original input order.
     let mut full_text = String::new();
-    for (i, page_b64) in pages.iter().enumerate() {
-        let desc = describe_page_image(state, page_b64, i + 1).await?;
+    for result in results {
+        let desc = result?;
         full_text.push_str(&desc);
         full_text.push_str("\n\n");
     }
