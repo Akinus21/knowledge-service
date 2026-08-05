@@ -10,6 +10,7 @@ pub struct Config {
     pub vision_model: String,     // e.g. gemma4:cloud
     pub soffice_path: String,     // e.g. soffice
     pub max_pages: usize,         // cap per-document page rendering
+    pub vision_concurrency: usize, // max simultaneous vision calls per document
 }
 
 pub struct AppState {
@@ -99,31 +100,49 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         If there is a table, describe its structure and content. Be thorough - this \
         description is the only record of this page's visual content that will exist.";
 
-    let resp = state
-        .client
-        .post(format!("{}/api/generate", state.config.ollama_url))
-        .json(&json!({
-            "model": state.config.vision_model,
-            "prompt": prompt,
-            "images": [page_b64_png],
-            "stream": false
-        }))
-        .send()
-        .await?;
+    const MAX_RETRIES: u32 = 4;
+    let mut last_err = None;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("vision request failed for page {page_num} ({status}): {body}"));
+    for attempt in 0..=MAX_RETRIES {
+        if attempt > 0 {
+            let wait = std::time::Duration::from_secs(1 << (attempt - 1));
+            tracing::warn!("describe_page_image: page {page_num} rate-limited, retrying in {}s (attempt {attempt}/{MAX_RETRIES})", wait.as_secs());
+            tokio::time::sleep(wait).await;
+        }
+
+        let resp = state
+            .client
+            .post(format!("{}/api/generate", state.config.ollama_url))
+            .json(&json!({
+                "model": state.config.vision_model,
+                "prompt": prompt,
+                "images": [page_b64_png],
+                "stream": false
+            }))
+            .send()
+            .await?;
+
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            last_err = Some(anyhow!("rate limited (429)"));
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("vision request failed for page {page_num} ({status}): {body}"));
+        }
+
+        let body: Value = resp.json().await?;
+        let description = body
+            .get("response")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("vision response had no 'response' field: {body}"))?;
+
+        return Ok(format!("--- Page {page_num} ---\n{description}"));
     }
 
-    let body: Value = resp.json().await?;
-    let description = body
-        .get("response")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("vision response had no 'response' field: {body}"))?;
-
-    Ok(format!("--- Page {page_num} ---\n{description}"))
+    Err(last_err.unwrap_or_else(|| anyhow!("vision request for page {page_num} failed after {MAX_RETRIES} retries")))
 }
 
 /// Renders a document's pages as PNG images using LibreOffice + Poppler,
@@ -263,27 +282,41 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 /// each via vision, concatenate into one text blob. Vision runs exactly
 /// once per page, ever - this cost is paid at ingestion time only.
 ///
-/// Pages are described CONCURRENTLY, not sequentially - a multi-page
-/// document processed one vision call at a time can easily take minutes,
-/// which is long enough to exceed most reverse-proxy timeouts (and, on
-/// Cloudflare free/pro tiers, a hard ~100s limit no server-side config can
-/// override). Concurrency turns "N pages × per-page time" into roughly
-/// "the slowest single page's time," which is the fix that actually
-/// matters here, not a longer timeout tolerating a slow sequential process.
+/// Pages are described with BOUNDED concurrency, not sequentially and not
+/// fully unbounded either. A first attempt at this used
+/// futures::future::join_all to fire every page's vision call at once,
+/// which fixed the sequential-timeout problem but immediately hit
+/// Ollama's own concurrent-request rate limit (429 "too many concurrent
+/// requests") on any document with more than a handful of pages. This
+/// caps concurrency instead, keeping real parallelism (much faster than
+/// fully sequential) while staying under whatever the actual limit is.
 pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], extension: &str) -> Result<String> {
-    let pages = render_document_pages(state, doc_bytes, extension).await?;
+    use futures::stream::StreamExt;
 
-    let futures = pages.iter().enumerate().map(|(i, page_b64)| {
-        describe_page_image(state, page_b64, i + 1)
+    let pages = render_document_pages(state, doc_bytes, extension).await?;
+    let concurrency = state.config.vision_concurrency;
+
+    let results: Vec<Result<String>> = futures::stream::iter(pages.iter().enumerate())
+        .map(|(i, page_b64)| describe_page_image(state, page_b64, i + 1))
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+
+    // NOTE: buffer_unordered does not preserve input order in its output
+    // order, but we need pages in document order in the final text. Since
+    // describe_page_image already tags each result with "--- Page N ---",
+    // sort by that tag rather than relying on completion order.
+    let mut described: Vec<String> = results.into_iter().collect::<Result<Vec<_>>>()?;
+    described.sort_by_key(|s| {
+        s.lines()
+            .next()
+            .and_then(|line| line.trim_start_matches("--- Page ").split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
     });
 
-    let results = futures::future::join_all(futures).await;
-
-    // Preserve page order even though calls completed concurrently -
-    // join_all already returns results in the original input order.
     let mut full_text = String::new();
-    for result in results {
-        let desc = result?;
+    for desc in described {
         full_text.push_str(&desc);
         full_text.push_str("\n\n");
     }
