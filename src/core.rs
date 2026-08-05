@@ -88,7 +88,7 @@ pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::V
 }
 
 /// Describes a single page image via the vision model. This is the ONLY
-/// place in the whole pipeline that needs a vision-capable model — every
+/// place in the whole pipeline that needs a vision-capable model - every
 /// consumer downstream of this (search, any LibreChat agent) only ever
 /// sees the resulting text description, never the image itself.
 pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page_num: usize) -> Result<String> {
@@ -96,7 +96,7 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
         Transcribe all visible text verbatim. If there is a diagram, chart, or figure, \
         describe its structure explicitly: what shapes/elements are present, how they \
         are connected or arranged, any labels, and what the diagram appears to represent. \
-        If there is a table, describe its structure and content. Be thorough — this \
+        If there is a table, describe its structure and content. Be thorough - this \
         description is the only record of this page's visual content that will exist.";
 
     let resp = state
@@ -207,9 +207,9 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
 
 /// Full ingestion pipeline for an office document: render pages, describe
 /// each via vision, concatenate into one text blob. Vision runs exactly
-/// once per page, ever — this cost is paid at ingestion time only.
+/// once per page, ever - this cost is paid at ingestion time only.
 ///
-/// Pages are described CONCURRENTLY, not sequentially — a multi-page
+/// Pages are described CONCURRENTLY, not sequentially - a multi-page
 /// document processed one vision call at a time can easily take minutes,
 /// which is long enough to exceed most reverse-proxy timeouts (and, on
 /// Cloudflare free/pro tiers, a hard ~100s limit no server-side config can
@@ -225,7 +225,7 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
 
     let results = futures::future::join_all(futures).await;
 
-    // Preserve page order even though calls completed concurrently —
+    // Preserve page order even though calls completed concurrently -
     // join_all already returns results in the original input order.
     let mut full_text = String::new();
     for result in results {
