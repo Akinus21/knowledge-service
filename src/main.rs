@@ -55,10 +55,13 @@ async fn main() -> Result<()> {
     );
 
     let app = Router::new()
-        .route("/", get(index))
+        .route("/", get(search_page))
+        .route("/kb", get(kb_page))
+        .route("/manage", get(manage_page))
         .route("/api/domains", get(list_domains).post(create_domain))
+        .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
-        .route("/api/records/:id", axum::routing::delete(delete_record))
+        .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
         .nest_service("/mcp", mcp_service)
         .layer(axum::extract::DefaultBodyLimit::max(200 * 1024 * 1024))
@@ -112,22 +115,34 @@ async fn create_domain(State(state): State<Arc<AppState>>, Json(req): Json<Creat
     }
 }
 
+async fn delete_domain(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> impl IntoResponse {
+    // kb_records.domain_id has ON DELETE CASCADE, so this also removes every
+    // record in the domain — worth the UI making that consequence obvious
+    // before calling this, since it's not reversible.
+    let result = sqlx::query("DELETE FROM kb_domains WHERE id = $1").bind(id).execute(&state.db).await;
+    match result {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("delete failed: {e}")),
+    }
+}
+
 // ---------- Records ----------
 
 async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
     let domain = params.get("domain").cloned();
 
     let rows = if let Some(domain_name) = domain {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
-            "SELECT r.id, r.title, r.filename, r.created_at FROM kb_records r
+        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
+            "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
              JOIN kb_domains d ON d.id = r.domain_id WHERE d.name = $1 ORDER BY r.title",
         )
         .bind(domain_name)
         .fetch_all(&state.db)
         .await
     } else {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
-            "SELECT id, title, filename, created_at FROM kb_records ORDER BY title",
+        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
+            "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
+             JOIN kb_domains d ON d.id = r.domain_id ORDER BY d.name, r.title",
         )
         .fetch_all(&state.db)
         .await
@@ -137,8 +152,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
         Ok(rows) => {
             let records: Vec<Value> = rows
                 .into_iter()
-                .map(|(id, title, filename, created_at)| {
-                    json!({ "id": id, "title": title, "filename": filename, "created_at": created_at })
+                .map(|(id, title, filename, created_at, domain)| {
+                    json!({ "id": id, "title": title, "filename": filename, "created_at": created_at, "domain": domain })
                 })
                 .collect();
             Json(records).into_response()
@@ -232,6 +247,21 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
     }
 }
 
+async fn get_record(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> impl IntoResponse {
+    let row = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT r.title, r.content, d.name FROM kb_records r JOIN kb_domains d ON d.id = r.domain_id WHERE r.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await;
+
+    match row {
+        Ok(Some((title, content, domain))) => Json(json!({ "title": title, "content": content, "domain": domain })).into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "record not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
+    }
+}
+
 async fn delete_record(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<Uuid>) -> impl IntoResponse {
     let result = sqlx::query("DELETE FROM kb_records WHERE id = $1").bind(id).execute(&state.db).await;
     match result {
@@ -312,6 +342,16 @@ struct SearchRequest {
 struct CreateDomainMcpRequest {
     name: String,
     description: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct AddRecordRequest {
+    /// Name of an existing domain to save this into. Check list_domains first.
+    domain: String,
+    /// A short, descriptive title for this finding.
+    title: String,
+    /// The synthesized text content to persist.
+    content: String,
 }
 
 #[rmcp::tool_router]
@@ -408,6 +448,48 @@ impl KnowledgeMcp {
             format!("Created domain '{}'", req.name),
         )]))
     }
+
+    #[rmcp::tool(description = "Persist a synthesized text finding (e.g. research results, evergreen facts) directly into a domain — for text you've already written, not for uploading a document file. The domain must already exist; check list_domains first.")]
+    async fn add_record(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<AddRecordRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+
+        let domain_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM kb_domains WHERE name = $1")
+            .bind(&req.domain)
+            .fetch_optional(&self.state.db)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let Some(domain_id) = domain_id else {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("domain '{}' does not exist — call create_domain first, or check list_domains for the correct name", req.domain),
+                None,
+            ));
+        };
+
+        let embedding = core::embed_text(&self.state, &req.content)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO kb_records (id, domain_id, title, filename, content, embedding) VALUES ($1, $2, $3, NULL, $4, $5)",
+        )
+        .bind(id)
+        .bind(domain_id)
+        .bind(&req.title)
+        .bind(&req.content)
+        .bind(embedding)
+        .execute(&self.state.db)
+        .await
+        .map_err(|e| rmcp::ErrorData::internal_error(format!("insert failed: {e}"), None))?;
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+            format!("Saved '{}' to domain '{}'", req.title, req.domain),
+        )]))
+    }
 }
 
 #[rmcp::tool_handler]
@@ -423,43 +505,217 @@ impl rmcp::ServerHandler for KnowledgeMcp {
 
 // ---------- Web UI ----------
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
-}
-
-const INDEX_HTML: &str = r#"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Knowledge Service</title>
-<style>
-  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 3rem auto; padding: 0 1rem; background: #0d0d0d; color: #e5e5e5; }
+const SHARED_CSS: &str = r#"
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 0; background: #0d0d0d; color: #e5e5e5; }
+  .container { max-width: 900px; margin: 0 auto; padding: 0 1rem 3rem; }
+  nav { display: flex; gap: 0.3rem; padding: 1rem 1.5rem; border-bottom: 1px solid #262626; margin-bottom: 2rem; align-items: center; }
+  nav .brand { font-weight: 700; margin-right: 1.5rem; color: #eee; }
+  nav a { color: #999; text-decoration: none; padding: 0.5rem 0.9rem; border-radius: 6px; font-size: 0.9rem; }
+  nav a:hover { color: #ddd; background: #1a1a1a; }
+  nav a.active { color: #fff; background: #232323; }
   h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 1.2rem; }
+  h3 { font-size: 0.95rem; }
   input, select, textarea { background: #161616; border: 1px solid #333; color: #eee; padding: 0.5rem; border-radius: 4px; font-size: 0.9rem; }
   input[type=text], textarea { width: 100%; box-sizing: border-box; margin-bottom: 0.6rem; }
   button { background: #4a7a4a; color: white; border: none; padding: 0.5rem 1rem; border-radius: 4px; cursor: pointer; }
   button:hover { background: #5a9a5a; }
   button.secondary { background: #444; }
-  .section { margin-top: 2rem; border-top: 1px solid #333; padding-top: 1.5rem; }
-  #results, #domainList, #recordList { margin-top: 1rem; }
-  .result { border: 1px solid #333; border-radius: 6px; padding: 0.8rem; margin-bottom: 0.6rem; }
-  .result h3 { margin: 0 0 0.3rem; font-size: 0.95rem; color: #81c784; }
+  button.danger { background: #b85450; }
+  button.danger:hover { background: #d66; }
+  .section { margin-top: 2rem; border-top: 1px solid #262626; padding-top: 1.5rem; }
+  .subtext { font-size: 0.82rem; color: #888; margin: 0.2rem 0 0.7rem; }
+  .log-line { font-size: 0.85rem; padding: 0.15rem 0; }
+  .result { border: 1px solid #333; border-radius: 6px; padding: 0.9rem; margin-bottom: 0.7rem; }
+  .result h3 { margin: 0 0 0.3rem; color: #81c784; }
   .result .meta { font-size: 0.75rem; color: #888; margin-bottom: 0.4rem; }
+  .domain-group { margin-bottom: 1.6rem; }
+  .domain-group h2 { color: #81c784; border-bottom: 1px solid #262626; padding-bottom: 0.4rem; }
+  .record-row { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #1a1a1a; font-size: 0.88rem; cursor: pointer; }
+  .record-row:hover { color: #fff; }
+  .record-content { display: none; font-size: 0.85rem; color: #bbb; white-space: pre-wrap; padding: 0.6rem; background: #141414; border-radius: 4px; margin: 0.3rem 0 0.6rem; max-height: 400px; overflow-y: auto; }
+  .record-content.open { display: block; }
   .domain-tag { display: inline-block; background: #2a3a2a; color: #81c784; padding: 0.15rem 0.5rem; border-radius: 3px; font-size: 0.78rem; margin: 0.15rem; }
-  .record-row { display: flex; justify-content: space-between; padding: 0.4rem 0; border-bottom: 1px solid #1e1e1e; font-size: 0.88rem; }
-</style>
+  #drop { border: 2px dashed #555; border-radius: 8px; padding: 1.4rem 1rem; text-align: center; cursor: pointer; }
+  #drop.hover { border-color: #6c8ebf; background: #14202e; }
+  .search-hero { text-align: center; padding: 4rem 1rem 2rem; }
+  .search-hero.searched { padding: 1.5rem 1rem 1.5rem; }
+  .search-hero h1 { font-size: 2rem; margin-bottom: 1.5rem; }
+  .search-hero.searched h1 { font-size: 1.3rem; margin-bottom: 1rem; }
+  .search-bar { display: flex; gap: 0.5rem; max-width: 600px; margin: 0 auto; }
+  .search-bar input[type=text] { margin-bottom: 0; flex: 1; padding: 0.7rem 1rem; border-radius: 24px; }
+  .search-bar select { border-radius: 24px; }
+  .search-bar button { border-radius: 24px; padding: 0.6rem 1.4rem; }
+"#;
+
+const SHARED_JS: &str = r#"
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function populateDomainSelect(selectId, includeAllOption) {
+  const res = await fetch('/api/domains');
+  const domains = await res.json();
+  const sel = document.getElementById(selectId);
+  const opts = domains.map(d => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)}</option>`).join('');
+  sel.innerHTML = (includeAllOption ? '<option value="">All domains</option>' : '') + opts;
+  return domains;
+}
+"#;
+
+fn page_shell(active: &str, title: &str, body: &str, script: &str) -> String {
+    let nav_link = |path: &str, label: &str| {
+        let cls = if active == path { "active" } else { "" };
+        format!(r#"<a href="{path}" class="{cls}">{label}</a>"#)
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{title} — Knowledge Service</title>
+<style>{SHARED_CSS}</style>
 </head>
 <body>
-<h1>Knowledge Service</h1>
+<nav>
+  <span class="brand">Knowledge Service</span>
+  {nav_search}
+  {nav_kb}
+  {nav_manage}
+</nav>
+<div class="container">
+{body}
+</div>
+<script>
+{SHARED_JS}
+{script}
+</script>
+</body>
+</html>"#,
+        nav_search = nav_link("/", "Search"),
+        nav_kb = nav_link("/kb", "Knowledge Base"),
+        nav_manage = nav_link("/manage", "Manage"),
+    )
+}
 
-<div>
-  <input type="text" id="searchQuery" placeholder="Search the knowledge base...">
-  <select id="searchDomain"><option value="">All domains</option></select>
-  <button onclick="doSearch()">Search</button>
+// ---------- Page 1: Search (Google-esque homepage) ----------
+
+async fn search_page() -> Html<String> {
+    let body = r#"
+<div class="search-hero" id="hero">
+  <h1>Search the knowledge base</h1>
+  <div class="search-bar">
+    <input type="text" id="searchQuery" placeholder="Search..." onkeydown="if(event.key==='Enter') doSearch()">
+    <select id="searchDomain"></select>
+    <button onclick="doSearch()">Search</button>
+  </div>
 </div>
 <div id="results"></div>
+"#;
 
-<div class="section">
+    let script = r#"
+populateDomainSelect('searchDomain', true);
+
+async function doSearch() {
+  const query = document.getElementById('searchQuery').value.trim();
+  const domain = document.getElementById('searchDomain').value;
+  if (!query) return;
+
+  document.getElementById('hero').classList.add('searched');
+
+  const url = `/api/search?query=${encodeURIComponent(query)}` + (domain ? `&domain=${encodeURIComponent(domain)}` : '');
+  const results = document.getElementById('results');
+  results.innerHTML = '<p style="color:#888;">Searching...</p>';
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!Array.isArray(data)) { results.innerHTML = `<p class="subtext">Error: ${escapeHtml(JSON.stringify(data))}</p>`; return; }
+    results.innerHTML = data.length ? data.map(r =>
+      `<div class="result"><h3>${escapeHtml(r.title)}</h3><div class="meta">domain: ${escapeHtml(r.domain)} — relevance: ${r.relevance.toFixed(2)}</div><div>${escapeHtml(r.snippet)}${r.snippet.length >= 1000 ? '...' : ''}</div></div>`
+    ).join('') : '<p style="color:#888;">No results.</p>';
+  } catch (e) {
+    results.innerHTML = `<p class="subtext">Failed: ${escapeHtml(String(e))}</p>`;
+  }
+}
+"#;
+
+    Html(page_shell("/", "Search", body, script))
+}
+
+// ---------- Page 2: Knowledge Base (grouped by domain) ----------
+
+async fn kb_page() -> Html<String> {
+    let body = r#"
+<h1>Knowledge Base</h1>
+<select id="filterDomain" onchange="loadGrouped()" style="margin-bottom:1rem;"></select>
+<div id="groupedList">Loading...</div>
+"#;
+
+    let script = r#"
+populateDomainSelect('filterDomain', true).then(loadGrouped);
+
+async function loadGrouped() {
+  const domain = document.getElementById('filterDomain').value;
+  const url = domain ? `/api/records?domain=${encodeURIComponent(domain)}` : '/api/records';
+  const res = await fetch(url);
+  const records = await res.json();
+  const container = document.getElementById('groupedList');
+
+  if (!Array.isArray(records) || records.length === 0) {
+    container.innerHTML = '<p style="color:#888;">No records yet.</p>';
+    return;
+  }
+
+  const groups = {};
+  for (const r of records) {
+    if (!groups[r.domain]) groups[r.domain] = [];
+    groups[r.domain].push(r);
+  }
+
+  container.innerHTML = Object.keys(groups).sort().map(domainName => `
+    <div class="domain-group">
+      <h2>${escapeHtml(domainName)}</h2>
+      ${groups[domainName].map(r => `
+        <div class="record-row" onclick="toggleContent('${r.id}')">
+          <span>${escapeHtml(r.title)}</span>
+          <span style="color:#888;font-size:0.8rem;">${new Date(r.created_at).toLocaleDateString()}</span>
+        </div>
+        <div class="record-content" id="content-${r.id}"></div>
+      `).join('')}
+    </div>
+  `).join('');
+}
+
+const loadedContent = {};
+async function toggleContent(id) {
+  const el = document.getElementById(`content-${id}`);
+  const isOpen = el.classList.contains('open');
+  if (isOpen) { el.classList.remove('open'); return; }
+  el.classList.add('open');
+  if (!loadedContent[id]) {
+    el.textContent = 'Loading...';
+    try {
+      const res = await fetch(`/api/records/${id}`);
+      const data = await res.json();
+      if (!res.ok) { el.textContent = 'Failed to load: ' + JSON.stringify(data); return; }
+      el.textContent = data.content;
+      loadedContent[id] = true;
+    } catch (e) {
+      el.textContent = 'Failed to load: ' + e;
+    }
+  }
+}
+"#;
+
+    Html(page_shell("/kb", "Knowledge Base", body, script))
+}
+
+// ---------- Page 3: Manage ----------
+
+async fn manage_page() -> Html<String> {
+    let body = r#"
+<h1>Manage</h1>
+
+<div class="section" style="margin-top:0.5rem;border-top:none;padding-top:0;">
   <h2>Domains</h2>
   <div id="domainList"></div>
   <input type="text" id="newDomainName" placeholder="New domain name">
@@ -470,32 +726,41 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <div class="section">
   <h2>Add a record</h2>
   <select id="uploadDomain"></select>
+
+  <h3>Paste text directly</h3>
   <input type="text" id="recordTitle" placeholder="Title">
-  <textarea id="recordText" rows="4" placeholder="Paste text directly, or upload a file below instead"></textarea>
-  <input type="file" id="recordFile">
-  <button onclick="createRecord()">Add Record</button>
-  <div id="uploadStatus" style="margin-top:0.5rem;font-size:0.85rem;"></div>
+  <textarea id="recordText" rows="4" placeholder="Paste text content..."></textarea>
+  <button onclick="createTextRecord()">Add Record</button>
+  <div id="textUploadStatus" style="margin-top:0.5rem;font-size:0.85rem;"></div>
+
+  <h3 style="margin-top:1.5rem;">Upload files (bulk supported)</h3>
+  <p class="subtext" style="margin-top:0;">Each file becomes its own record, titled from its filename. Large or image-heavy documents can take a while.</p>
+  <div id="drop">Drag files here, or click to choose (multiple allowed)</div>
+  <input type="file" id="recordFiles" multiple style="display:none">
+  <div id="fileUploadLog" style="margin-top:0.6rem;"></div>
 </div>
 
 <div class="section">
   <h2>Records</h2>
-  <select id="filterDomain" onchange="loadRecords()"><option value="">All domains</option></select>
-  <div id="recordList"></div>
+  <select id="filterDomain" onchange="loadRecords()"></select>
+  <div id="recordList" style="margin-top:1rem;"></div>
 </div>
+"#;
 
-<script>
-function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    let script = r#"
+populateDomainSelect('uploadDomain', false);
+populateDomainSelect('filterDomain', true).then(loadRecords);
+loadDomainList();
 
-async function loadDomains() {
+async function loadDomainList() {
   const res = await fetch('/api/domains');
   const domains = await res.json();
-  const opts = domains.map(d => `<option value="${escapeHtml(d.name)}">${escapeHtml(d.name)}</option>`).join('');
-  document.getElementById('searchDomain').innerHTML = '<option value="">All domains</option>' + opts;
-  document.getElementById('uploadDomain').innerHTML = opts || '<option value="">(create a domain first)</option>';
-  document.getElementById('filterDomain').innerHTML = '<option value="">All domains</option>' + opts;
-  document.getElementById('domainList').innerHTML = domains.map(d =>
-    `<span class="domain-tag">${escapeHtml(d.name)}${d.description ? ' — ' + escapeHtml(d.description) : ''}</span>`
-  ).join('') || '<span style="color:#888;">No domains yet.</span>';
+  document.getElementById('domainList').innerHTML = domains.length ? domains.map(d =>
+    `<div class="record-row">
+      <span class="domain-tag">${escapeHtml(d.name)}${d.description ? ' — ' + escapeHtml(d.description) : ''}</span>
+      <button class="danger" onclick="deleteDomain('${d.id}', '${escapeHtml(d.name).replace(/'/g,"\\'")}')">Delete</button>
+    </div>`
+  ).join('') : '<p style="color:#888;">No domains yet.</p>';
 }
 
 async function createDomain() {
@@ -510,44 +775,95 @@ async function createDomain() {
   if (!res.ok || data.ok === false) { alert('Failed: ' + JSON.stringify(data)); return; }
   document.getElementById('newDomainName').value = '';
   document.getElementById('newDomainDesc').value = '';
-  loadDomains();
+  loadDomainList();
+  populateDomainSelect('uploadDomain', false);
+  populateDomainSelect('filterDomain', true);
 }
 
-async function createRecord() {
+async function deleteDomain(id, name) {
+  if (!confirm(`Delete domain "${name}"? This also deletes every record inside it. This cannot be undone.`)) return;
+  const res = await fetch(`/api/domains/${id}`, { method: 'DELETE' });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) { alert('Failed: ' + JSON.stringify(data)); return; }
+  loadDomainList();
+  populateDomainSelect('uploadDomain', false);
+  populateDomainSelect('filterDomain', true).then(loadRecords);
+}
+
+async function createTextRecord() {
   const domain = document.getElementById('uploadDomain').value;
   const title = document.getElementById('recordTitle').value.trim();
   const text = document.getElementById('recordText').value;
-  const fileInput = document.getElementById('recordFile');
-  const status = document.getElementById('uploadStatus');
+  const status = document.getElementById('textUploadStatus');
   if (!domain || !title) { alert('Domain and title are required.'); return; }
+  if (!text.trim()) { alert('Enter some text.'); return; }
 
   const form = new FormData();
   form.append('domain', domain);
   form.append('title', title);
-  if (fileInput.files.length > 0) {
-    form.append('file', fileInput.files[0]);
-    status.textContent = 'Uploading and processing (this can take a while for documents with images)...';
-  } else if (text.trim()) {
-    form.append('text', text);
-    status.textContent = 'Uploading...';
-  } else {
-    alert('Provide either text or a file.');
-    return;
-  }
+  form.append('text', text);
+  status.textContent = 'Uploading...';
 
   try {
     const res = await fetch('/api/records', { method: 'POST', body: form });
     const data = await res.json();
     if (!res.ok || data.ok === false) { status.textContent = 'Failed: ' + JSON.stringify(data); return; }
-    status.textContent = `Added (${data.content_length} chars extracted).`;
+    status.textContent = `Added (${data.content_length} chars).`;
     document.getElementById('recordTitle').value = '';
     document.getElementById('recordText').value = '';
-    fileInput.value = '';
     loadRecords();
   } catch (e) {
     status.textContent = 'Failed: ' + e;
   }
 }
+
+function titleFromFilename(filename) {
+  const idx = filename.lastIndexOf('.');
+  return idx > 0 ? filename.slice(0, idx) : filename;
+}
+
+async function uploadFilesBulk(files) {
+  const domain = document.getElementById('uploadDomain').value;
+  const log = document.getElementById('fileUploadLog');
+  if (!domain) { alert('Select a domain first.'); return; }
+  if (!files || files.length === 0) return;
+
+  for (const file of files) {
+    const line = document.createElement('div');
+    line.className = 'log-line';
+    line.textContent = `Processing ${file.name}...`;
+    log.prepend(line);
+
+    const form = new FormData();
+    form.append('domain', domain);
+    form.append('title', titleFromFilename(file.name));
+    form.append('file', file);
+
+    try {
+      const res = await fetch('/api/records', { method: 'POST', body: form });
+      const data = await res.json();
+      if (res.ok && data.ok !== false) {
+        line.textContent = `✓ ${file.name} (${data.content_length} chars extracted)`;
+        line.style.color = '#81c784';
+      } else {
+        line.textContent = `✗ ${file.name}: ${JSON.stringify(data)}`;
+        line.style.color = '#e57373';
+      }
+    } catch (e) {
+      line.textContent = `✗ ${file.name}: ${e}`;
+      line.style.color = '#e57373';
+    }
+  }
+  loadRecords();
+}
+
+const drop = document.getElementById('drop');
+const fileInputBulk = document.getElementById('recordFiles');
+drop.onclick = () => fileInputBulk.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('hover'); };
+drop.ondragleave = () => drop.classList.remove('hover');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('hover'); uploadFilesBulk(e.dataTransfer.files); };
+fileInputBulk.onchange = () => uploadFilesBulk(fileInputBulk.files);
 
 async function loadRecords() {
   const domain = document.getElementById('filterDomain').value;
@@ -555,8 +871,8 @@ async function loadRecords() {
   const res = await fetch(url);
   const records = await res.json();
   document.getElementById('recordList').innerHTML = records.length ? records.map(r =>
-    `<div class="record-row"><span>${escapeHtml(r.title)}</span><button class="secondary" onclick="deleteRecord('${r.id}')">Delete</button></div>`
-  ).join('') : '<div style="color:#888;">No records.</div>';
+    `<div class="record-row"><span>${escapeHtml(r.title)} <span style="color:#666;">(${escapeHtml(r.domain)})</span></span><button class="danger" onclick="deleteRecord('${r.id}')">Delete</button></div>`
+  ).join('') : '<p style="color:#888;">No records.</p>';
 }
 
 async function deleteRecord(id) {
@@ -564,21 +880,7 @@ async function deleteRecord(id) {
   await fetch(`/api/records/${id}`, { method: 'DELETE' });
   loadRecords();
 }
+"#;
 
-async function doSearch() {
-  const query = document.getElementById('searchQuery').value.trim();
-  const domain = document.getElementById('searchDomain').value;
-  if (!query) return;
-  const url = `/api/search?query=${encodeURIComponent(query)}` + (domain ? `&domain=${encodeURIComponent(domain)}` : '');
-  const res = await fetch(url);
-  const results = await res.json();
-  document.getElementById('results').innerHTML = results.length ? results.map(r =>
-    `<div class="result"><h3>${escapeHtml(r.title)}</h3><div class="meta">domain: ${escapeHtml(r.domain)} — relevance: ${r.relevance.toFixed(2)}</div><div>${escapeHtml(r.snippet)}${r.snippet.length >= 1000 ? '...' : ''}</div></div>`
-  ).join('') : '<div style="color:#888;">No results.</div>';
+    Html(page_shell("/manage", "Manage", body, script))
 }
-
-loadDomains();
-loadRecords();
-</script>
-</body>
-</html>"#;
