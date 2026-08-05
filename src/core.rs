@@ -38,6 +38,8 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
             id UUID PRIMARY KEY,
             domain_id UUID NOT NULL REFERENCES kb_domains(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
+            base_title TEXT,
+            chunk_index INT NOT NULL DEFAULT 1,
             filename TEXT,
             content TEXT NOT NULL,
             embedding vector(768),
@@ -46,6 +48,18 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     )
     .execute(db)
     .await?;
+
+    // Older deployments may already have this table without these columns.
+    sqlx::query("ALTER TABLE kb_records ADD COLUMN IF NOT EXISTS base_title TEXT")
+        .execute(db)
+        .await?;
+    sqlx::query("ALTER TABLE kb_records ADD COLUMN IF NOT EXISTS chunk_index INT NOT NULL DEFAULT 1")
+        .execute(db)
+        .await?;
+    // Backfill base_title for any existing rows where it's still null.
+    sqlx::query("UPDATE kb_records SET base_title = title WHERE base_title IS NULL")
+        .execute(db)
+        .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS kb_records_embedding_idx
