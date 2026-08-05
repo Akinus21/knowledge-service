@@ -296,8 +296,8 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
     let pages = render_document_pages(state, doc_bytes, extension).await?;
     let concurrency = state.config.vision_concurrency;
 
-    let results: Vec<Result<String>> = futures::stream::iter(pages.iter().enumerate())
-        .map(|(i, page_b64)| describe_page_image(state, page_b64, i + 1))
+    let results: Vec<Result<String>> = futures::stream::iter(pages.into_iter().enumerate())
+        .map(|(i, page_b64)| async move { describe_page_image(state, &page_b64, i + 1).await })
         .buffer_unordered(concurrency)
         .collect()
         .await;
