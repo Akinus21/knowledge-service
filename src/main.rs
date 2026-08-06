@@ -134,8 +134,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
     let domain = params.get("domain").cloned();
 
     let rows = if let Some(domain_name) = domain {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
-            "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
+        sqlx::query_as::<_, (Uuid, String, String, i32, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
+            "SELECT r.id, r.title, r.base_title, r.chunk_index, r.filename, r.created_at, d.name FROM kb_records r
              JOIN kb_domains d ON d.id = r.domain_id WHERE d.name = $1
              ORDER BY r.base_title, r.chunk_index",
         )
@@ -143,8 +143,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
         .fetch_all(&state.db)
         .await
     } else {
-        sqlx::query_as::<_, (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
-            "SELECT r.id, r.title, r.filename, r.created_at, d.name FROM kb_records r
+        sqlx::query_as::<_, (Uuid, String, String, i32, Option<String>, chrono::DateTime<chrono::Utc>, String)>(
+            "SELECT r.id, r.title, r.base_title, r.chunk_index, r.filename, r.created_at, d.name FROM kb_records r
              JOIN kb_domains d ON d.id = r.domain_id
              ORDER BY d.name, r.base_title, r.chunk_index",
         )
@@ -156,8 +156,8 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
         Ok(rows) => {
             let records: Vec<Value> = rows
                 .into_iter()
-                .map(|(id, title, filename, created_at, domain)| {
-                    json!({ "id": id, "title": title, "filename": filename, "created_at": created_at, "domain": domain })
+                .map(|(id, title, base_title, chunk_index, filename, created_at, domain)| {
+                    json!({ "id": id, "title": title, "base_title": base_title, "chunk_index": chunk_index, "filename": filename, "created_at": created_at, "domain": domain })
                 })
                 .collect();
             Json(records).into_response()
@@ -956,40 +956,56 @@ async function loadGrouped() {
     return;
   }
 
-  const groups = {};
+  // Group by (domain, base_title) so a multi-chunk document shows as one
+  // row instead of one row per chunk — chunking is the right architecture
+  // for search quality, but not for browsing.
+  const domains = {};
   for (const r of records) {
-    if (!groups[r.domain]) groups[r.domain] = [];
-    groups[r.domain].push(r);
+    if (!domains[r.domain]) domains[r.domain] = {};
+    const key = r.base_title || r.title;
+    if (!domains[r.domain][key]) {
+      domains[r.domain][key] = { title: key, ids: [], created_at: r.created_at };
+    }
+    domains[r.domain][key].ids.push(r.id); // already in chunk_index order from the API
   }
 
-  container.innerHTML = Object.keys(groups).sort().map(domainName => `
+  container.innerHTML = Object.keys(domains).sort().map(domainName => {
+    const docs = Object.values(domains[domainName]).sort((a, b) => a.title.localeCompare(b.title));
+    return `
     <div class="domain-group">
       <h2>${escapeHtml(domainName)}</h2>
-      ${groups[domainName].map(r => `
-        <div class="record-row" onclick="toggleContent('${r.id}')">
-          <span>${escapeHtml(r.title)}</span>
-          <span style="color:#888;font-size:0.8rem;">${new Date(r.created_at).toLocaleDateString()}</span>
+      ${docs.map(doc => {
+        const docId = doc.ids.join(',');
+        const partsNote = doc.ids.length > 1 ? ` <span style="color:#888;font-size:0.78rem;">(${doc.ids.length} parts)</span>` : '';
+        return `
+        <div class="record-row" onclick="toggleContent('${docId}')">
+          <span>${escapeHtml(doc.title)}${partsNote}</span>
+          <span style="color:#888;font-size:0.8rem;">${new Date(doc.created_at).toLocaleDateString()}</span>
         </div>
-        <div class="record-content" id="content-${r.id}"></div>
-      `).join('')}
+        <div class="record-content" id="content-${docId}"></div>
+      `;
+      }).join('')}
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 const loadedContent = {};
-async function toggleContent(id) {
-  const el = document.getElementById(`content-${id}`);
+async function toggleContent(docId) {
+  const el = document.getElementById(`content-${docId}`);
   const isOpen = el.classList.contains('open');
   if (isOpen) { el.classList.remove('open'); return; }
   el.classList.add('open');
-  if (!loadedContent[id]) {
+  if (!loadedContent[docId]) {
     el.textContent = 'Loading...';
     try {
-      const res = await fetch(`/api/records/${id}`);
-      const data = await res.json();
-      if (!res.ok) { el.textContent = 'Failed to load: ' + JSON.stringify(data); return; }
-      el.textContent = data.content;
-      loadedContent[id] = true;
+      const ids = docId.split(',');
+      // Fetch every chunk and concatenate in order — reconstructs the full
+      // document from what's stored as separate, independently-searchable
+      // chunks under the hood.
+      const results = await Promise.all(ids.map(id => fetch(`/api/records/${id}`).then(r => r.json())));
+      el.textContent = results.map(r => r.content || `[failed to load: ${JSON.stringify(r)}]`).join('\n\n');
+      loadedContent[docId] = true;
     } catch (e) {
       el.textContent = 'Failed to load: ' + e;
     }
