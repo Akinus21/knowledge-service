@@ -11,12 +11,40 @@ pub struct Config {
     pub soffice_path: String,     // e.g. soffice
     pub max_pages: usize,         // cap per-document page rendering
     pub vision_concurrency: usize, // max simultaneous vision calls per document
+    pub document_workers: usize,  // max documents processed simultaneously across all uploads
+}
+
+/// A unit of background work: either a file needing the full vision
+/// pipeline, or rich-text HTML needing embedded-image processing. Sent
+/// through AppState's job queue rather than spawned directly per upload -
+/// a bulk upload of many files used to fire ALL of them fully concurrently
+/// (every file's own LibreOffice conversion plus its own vision-call batch,
+/// all at once), which overwhelmed both CPU/memory and Ollama's rate
+/// limits. A fixed-size worker pool pulling from this queue processes
+/// documents one at a time (or a small configured number at a time)
+/// regardless of how many were uploaded together.
+pub enum JobWork {
+    File {
+        job_id: Uuid,
+        domain_id: Uuid,
+        title: String,
+        filename: Option<String>,
+        bytes: Vec<u8>,
+        ext: String,
+    },
+    RichText {
+        job_id: Uuid,
+        domain_id: Uuid,
+        title: String,
+        html: String,
+    },
 }
 
 pub struct AppState {
     pub db: PgPool,
     pub client: reqwest::Client,
     pub config: Config,
+    pub job_tx: tokio::sync::mpsc::UnboundedSender<JobWork>,
 }
 
 pub async fn init_schema(db: &PgPool) -> Result<()> {
