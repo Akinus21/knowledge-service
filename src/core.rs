@@ -5,13 +5,118 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub struct Config {
-    pub ollama_url: String,       // e.g. http://ollama:11434
-    pub embed_model: String,      // e.g. nomic-embed-text
-    pub vision_model: String,     // e.g. gemma4:cloud
-    pub soffice_path: String,     // e.g. soffice
-    pub max_pages: usize,         // cap per-document page rendering
-    pub vision_concurrency: usize, // max simultaneous vision calls per document
-    pub document_workers: usize,  // max documents processed simultaneously across all uploads
+    pub ollama_url: String,   // e.g. http://ollama:11434
+    pub soffice_path: String, // e.g. soffice
+}
+
+pub const DEFAULT_VISION_PROMPT: &str = "Describe this image in detail for someone who cannot see it. \
+    Transcribe all visible text verbatim. \
+    \
+    If there is a diagram showing connected elements (a graph, flowchart, network, \
+    state machine, Petri net, or similar) - this is critical, do not summarize it \
+    loosely: identify every distinct labeled element first (list each one by its \
+    exact label). Then, separately, enumerate every single connection/arrow \
+    individually, stating explicitly which element it starts at and which element \
+    it ends at, and the direction of the arrow. Do not describe the diagram's \
+    overall shape or general impression instead of this - the exact connections are \
+    the only thing that matters for a diagram like this, and a vague description is \
+    worse than a precise but shorter one. If two elements are connected in both \
+    directions, or a connection has any special notation (weight, condition, dashed \
+    vs solid line), state that explicitly too. \
+    \
+    If there is a table, describe its structure and content precisely, row by row. \
+    \
+    Be thorough - this description is the only record of this image's visual \
+    content that will exist, and anyone using it later has no way to check it \
+    against the original image.";
+
+/// Everything the user can tune from the Settings page, live, without a
+/// restart - except document_workers, which sizes a fixed worker pool
+/// spawned once at startup and only takes effect on next restart. Loaded
+/// once from the DB at boot (falling back to env vars only if no row
+/// exists yet, i.e. first-ever boot), then held behind a lock that every
+/// request reads fresh, so a save takes effect on the very next call.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub vision_model: String,
+    pub embed_model: String,
+    pub vision_prompt: String,
+    pub max_pages: i32,
+    pub vision_concurrency: i32,
+    pub document_workers: i32,
+    /// Ollama's num_ctx override, sent to both /api/generate and
+    /// /api/embeddings when set. Leave unset to use each model's own
+    /// default context window.
+    pub ollama_num_ctx: Option<i32>,
+}
+
+pub async fn init_settings_table(db: &PgPool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS kb_settings (
+            id INT PRIMARY KEY DEFAULT 1,
+            vision_model TEXT NOT NULL,
+            embed_model TEXT NOT NULL,
+            vision_prompt TEXT NOT NULL,
+            max_pages INT NOT NULL,
+            vision_concurrency INT NOT NULL,
+            document_workers INT NOT NULL,
+            ollama_num_ctx INT,
+            CHECK (id = 1)
+        )",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Loads settings from the DB, or - only on a genuinely first-ever boot,
+/// when no row exists - builds defaults from env vars (or hardcoded
+/// fallbacks) and persists them immediately, so the Settings page always
+/// has something real to show and edit.
+pub async fn load_settings(db: &PgPool) -> Result<Settings> {
+    let existing = sqlx::query_as::<_, (String, String, String, i32, i32, i32, Option<i32>)>(
+        "SELECT vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx FROM kb_settings WHERE id = 1",
+    )
+    .fetch_optional(db)
+    .await?;
+
+    if let Some((vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx)) = existing {
+        return Ok(Settings { vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx });
+    }
+
+    let defaults = Settings {
+        vision_model: std::env::var("VISION_MODEL").unwrap_or_else(|_| "gemma4:cloud".to_string()),
+        embed_model: std::env::var("EMBED_MODEL").unwrap_or_else(|_| "nomic-embed-text".to_string()),
+        vision_prompt: DEFAULT_VISION_PROMPT.to_string(),
+        max_pages: std::env::var("MAX_PAGES").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
+        vision_concurrency: std::env::var("VISION_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
+        document_workers: std::env::var("DOCUMENT_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
+        ollama_num_ctx: std::env::var("OLLAMA_NUM_CTX").ok().and_then(|s| s.parse().ok()),
+    };
+
+    save_settings(db, &defaults).await?;
+    tracing::info!("no settings row found - bootstrapped defaults from env vars and saved");
+    Ok(defaults)
+}
+
+pub async fn save_settings(db: &PgPool, settings: &Settings) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO kb_settings (id, vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (id) DO UPDATE SET
+            vision_model = $1, embed_model = $2, vision_prompt = $3,
+            max_pages = $4, vision_concurrency = $5, document_workers = $6, ollama_num_ctx = $7",
+    )
+    .bind(&settings.vision_model)
+    .bind(&settings.embed_model)
+    .bind(&settings.vision_prompt)
+    .bind(settings.max_pages)
+    .bind(settings.vision_concurrency)
+    .bind(settings.document_workers)
+    .bind(settings.ollama_num_ctx)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// A unit of background work: either a file needing the full vision
@@ -44,6 +149,7 @@ pub struct AppState {
     pub db: PgPool,
     pub client: reqwest::Client,
     pub config: Config,
+    pub settings: tokio::sync::RwLock<Settings>,
     pub job_tx: tokio::sync::mpsc::UnboundedSender<JobWork>,
 }
 
@@ -119,6 +225,8 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
         .execute(db)
         .await?;
 
+    init_settings_table(db).await?;
+
     Ok(())
 }
 
@@ -178,10 +286,20 @@ pub fn chunk_content(content: &str) -> Vec<String> {
 }
 
 pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::Vector> {
+    let (embed_model, num_ctx) = {
+        let s = state.settings.read().await;
+        (s.embed_model.clone(), s.ollama_num_ctx)
+    };
+
+    let mut body = json!({ "model": embed_model, "prompt": text });
+    if let Some(ctx) = num_ctx {
+        body["options"] = json!({ "num_ctx": ctx });
+    }
+
     let resp = state
         .client
         .post(format!("{}/api/embeddings", state.config.ollama_url))
-        .json(&json!({ "model": state.config.embed_model, "prompt": text }))
+        .json(&body)
         .send()
         .await?;
 
@@ -219,26 +337,10 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
 /// outside the document-rendering pipeline (e.g. standalone images embedded
 /// in a rich-text paste) don't get mislabeled as "Page N".
 pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num: usize, label: &str) -> Result<String> {
-    let prompt = "Describe this image in detail for someone who cannot see it. \
-        Transcribe all visible text verbatim. \
-        \
-        If there is a diagram showing connected elements (a graph, flowchart, network, \
-        state machine, Petri net, or similar) — this is critical, do not summarize it \
-        loosely: identify every distinct labeled element first (list each one by its \
-        exact label). Then, separately, enumerate every single connection/arrow \
-        individually, stating explicitly which element it starts at and which element \
-        it ends at, and the direction of the arrow. Do not describe the diagram's \
-        overall shape or general impression instead of this — the exact connections are \
-        the only thing that matters for a diagram like this, and a vague description is \
-        worse than a precise but shorter one. If two elements are connected in both \
-        directions, or a connection has any special notation (weight, condition, dashed \
-        vs solid line), state that explicitly too. \
-        \
-        If there is a table, describe its structure and content precisely, row by row. \
-        \
-        Be thorough - this description is the only record of this image's visual \
-        content that will exist, and anyone using it later has no way to check it \
-        against the original image.";
+    let (prompt, vision_model, num_ctx) = {
+        let s = state.settings.read().await;
+        (s.vision_prompt.clone(), s.vision_model.clone(), s.ollama_num_ctx)
+    };
 
     let started = std::time::Instant::now();
     tracing::info!("describe_image_labeled: {label} {num} starting vision call");
@@ -253,15 +355,20 @@ pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num:
             tokio::time::sleep(wait).await;
         }
 
+        let mut body = json!({
+            "model": vision_model,
+            "prompt": prompt,
+            "images": [image_b64],
+            "stream": false
+        });
+        if let Some(ctx) = num_ctx {
+            body["options"] = json!({ "num_ctx": ctx });
+        }
+
         let resp = match state
             .client
             .post(format!("{}/api/generate", state.config.ollama_url))
-            .json(&json!({
-                "model": state.config.vision_model,
-                "prompt": prompt,
-                "images": [image_b64],
-                "stream": false
-            }))
+            .json(&body)
             .send()
             .await
         {
@@ -411,7 +518,8 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
         }
     }
     page_files.sort();
-    page_files.truncate(state.config.max_pages);
+    let max_pages = state.settings.read().await.max_pages as usize;
+    page_files.truncate(max_pages);
 
     let mut pages_b64 = Vec::new();
     for path in page_files {
@@ -446,7 +554,7 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
     use futures::stream::StreamExt;
 
     let pages = render_document_pages(state, doc_bytes, extension).await?;
-    let concurrency = state.config.vision_concurrency;
+    let concurrency = state.settings.read().await.vision_concurrency as usize;
 
     let results: Vec<Result<String>> = futures::stream::iter(pages.into_iter().enumerate())
         .map(|(i, page_b64)| async move { describe_page_image(state, &page_b64, i + 1).await })

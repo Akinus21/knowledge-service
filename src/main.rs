@@ -31,13 +31,12 @@ async fn main() -> Result<()> {
 
     let config = Config {
         ollama_url: std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://ollama:11434".to_string()),
-        embed_model: std::env::var("EMBED_MODEL").unwrap_or_else(|_| "nomic-embed-text".to_string()),
-        vision_model: std::env::var("VISION_MODEL").unwrap_or_else(|_| "gemma4:cloud".to_string()),
         soffice_path: std::env::var("SOFFICE_PATH").unwrap_or_else(|_| "soffice".to_string()),
-        max_pages: std::env::var("MAX_PAGES").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
-        vision_concurrency: std::env::var("VISION_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
-        document_workers: std::env::var("DOCUMENT_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
     };
+
+    let settings = core::load_settings(&db).await?;
+    tracing::info!("settings loaded: vision_model={}, embed_model={}, max_pages={}, vision_concurrency={}, document_workers={}, num_ctx={:?}",
+        settings.vision_model, settings.embed_model, settings.max_pages, settings.vision_concurrency, settings.document_workers, settings.ollama_num_ctx);
 
     let (job_tx, job_rx) = tokio::sync::mpsc::unbounded_channel::<core::JobWork>();
 
@@ -47,6 +46,7 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(180)) // vision calls can be slow
             .build()?,
         config,
+        settings: tokio::sync::RwLock::new(settings),
         job_tx,
     });
 
@@ -57,8 +57,13 @@ async fn main() -> Result<()> {
     // Multiple workers share one receiver via a mutex, the standard Tokio
     // pattern for a multi-consumer queue since mpsc receivers aren't
     // natively shareable.
+    //
+    // NOTE: document_workers is read ONCE here at boot to size this pool.
+    // Editing it on the Settings page updates the DB and takes effect on
+    // the next restart — the running pool itself isn't dynamically
+    // resized, unlike every other setting, which is read fresh per call.
     let job_rx = Arc::new(tokio::sync::Mutex::new(job_rx));
-    let worker_count = state.config.document_workers;
+    let worker_count = state.settings.read().await.document_workers.max(1) as usize;
     tracing::info!("starting {worker_count} document worker(s)");
     for worker_id in 0..worker_count {
         let state = state.clone();
@@ -126,12 +131,14 @@ async fn main() -> Result<()> {
         .route("/", get(search_page))
         .route("/kb", get(kb_page))
         .route("/manage", get(manage_page))
+        .route("/settings", get(settings_page))
         .route("/api/domains", get(list_domains).post(create_domain))
         .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
         .route("/api/jobs/:id", get(get_job))
         .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
+        .route("/api/settings", get(get_settings).post(update_settings))
         .nest_service("/mcp", mcp_service)
         .layer(axum::extract::DefaultBodyLimit::max(200 * 1024 * 1024))
         .with_state(state);
@@ -630,6 +637,35 @@ async fn delete_record(State(state): State<Arc<AppState>>, axum::extract::Path(i
     }
 }
 
+// ---------- Settings ----------
+
+async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let settings = state.settings.read().await.clone();
+    Json(settings).into_response()
+}
+
+async fn update_settings(State(state): State<Arc<AppState>>, Json(new_settings): Json<core::Settings>) -> impl IntoResponse {
+    if new_settings.vision_model.trim().is_empty() || new_settings.embed_model.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "vision_model and embed_model cannot be empty");
+    }
+    if new_settings.vision_prompt.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "vision_prompt cannot be empty");
+    }
+    if new_settings.max_pages < 1 || new_settings.vision_concurrency < 1 || new_settings.document_workers < 1 {
+        return err_json(StatusCode::BAD_REQUEST, "max_pages, vision_concurrency, and document_workers must be at least 1");
+    }
+
+    if let Err(e) = core::save_settings(&state.db, &new_settings).await {
+        tracing::error!("update_settings: failed to save: {e}");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to save settings: {e}"));
+    }
+
+    *state.settings.write().await = new_settings;
+    tracing::info!("settings updated");
+
+    Json(json!({ "ok": true })).into_response()
+}
+
 // ---------- Search ----------
 
 async fn search(State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
@@ -943,6 +979,7 @@ fn page_shell(active: &str, title: &str, body: &str, script: &str, extra_head: &
   {nav_search}
   {nav_kb}
   {nav_manage}
+  {nav_settings}
 </nav>
 <div class="container">
 {body}
@@ -956,6 +993,7 @@ fn page_shell(active: &str, title: &str, body: &str, script: &str, extra_head: &
         nav_search = nav_link("/", "Search"),
         nav_kb = nav_link("/kb", "Knowledge Base"),
         nav_manage = nav_link("/manage", "Manage"),
+        nav_settings = nav_link("/settings", "Settings"),
     )
 }
 
@@ -1368,4 +1406,120 @@ async function deleteDocument(idsStr, title) {
   .ql-editor { min-height: 160px; }
 </style>"#;
     Html(page_shell("/manage", "Manage", body, script, extra_head))
+}
+
+// ---------- Page 4: Settings ----------
+
+async fn settings_page() -> Html<String> {
+    let body = r#"
+<h1>Settings</h1>
+<p class="subtext">Changes take effect on the very next upload or search - no restart needed, except where noted.</p>
+
+<div id="loadError" style="color:#e57373;"></div>
+
+<div class="section" style="margin-top:0.5rem;border-top:none;padding-top:0;">
+  <h2>Models</h2>
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Vision model (used to describe images and rendered document pages)</label>
+  <input type="text" id="visionModel" placeholder="gemma4:cloud">
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Embedding model (used for semantic search)</label>
+  <input type="text" id="embedModel" placeholder="nomic-embed-text">
+</div>
+
+<div class="section">
+  <h2>Vision prompt</h2>
+  <p class="subtext" style="margin-top:0;">The instruction sent to the vision model for every image, regardless of topic - editing this changes how future ingestions describe diagrams, tables, and text. Existing records are unaffected until re-uploaded.</p>
+  <textarea id="visionPrompt" rows="14" style="font-family:ui-monospace,monospace;font-size:0.82rem;"></textarea>
+  <button class="secondary" onclick="resetPromptToDefault()" style="margin-top:0.3rem;">Reset to default</button>
+</div>
+
+<div class="section">
+  <h2>Processing limits</h2>
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Max pages per document</label>
+  <input type="text" id="maxPages" placeholder="20">
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Vision concurrency (simultaneous vision calls per document)</label>
+  <input type="text" id="visionConcurrency" placeholder="3">
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Document workers (documents processed at once, across all uploads) — <strong>requires a restart to take effect</strong></label>
+  <input type="text" id="documentWorkers" placeholder="1">
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Ollama context length override (num_ctx) — leave blank to use each model's own default</label>
+  <input type="text" id="ollamaNumCtx" placeholder="(model default)">
+</div>
+
+<button onclick="saveSettings()" style="margin-top:1rem;">Save Settings</button>
+<div id="saveStatus" style="margin-top:0.5rem;font-size:0.85rem;"></div>
+"#;
+
+    let script = r#"
+let DEFAULT_PROMPT = '';
+
+async function loadSettings() {
+  try {
+    const res = await fetch('/api/settings');
+    const s = await res.json();
+    if (!res.ok) { document.getElementById('loadError').textContent = 'Failed to load: ' + JSON.stringify(s); return; }
+    document.getElementById('visionModel').value = s.vision_model || '';
+    document.getElementById('embedModel').value = s.embed_model || '';
+    document.getElementById('visionPrompt').value = s.vision_prompt || '';
+    document.getElementById('maxPages').value = s.max_pages ?? '';
+    document.getElementById('visionConcurrency').value = s.vision_concurrency ?? '';
+    document.getElementById('documentWorkers').value = s.document_workers ?? '';
+    document.getElementById('ollamaNumCtx').value = (s.ollama_num_ctx === null || s.ollama_num_ctx === undefined) ? '' : s.ollama_num_ctx;
+    if (!DEFAULT_PROMPT) DEFAULT_PROMPT = s.vision_prompt || '';
+  } catch (e) {
+    document.getElementById('loadError').textContent = 'Failed to load: ' + e;
+  }
+}
+
+function resetPromptToDefault() {
+  if (DEFAULT_PROMPT) document.getElementById('visionPrompt').value = DEFAULT_PROMPT;
+}
+
+async function saveSettings() {
+  const status = document.getElementById('saveStatus');
+
+  const numCtxRaw = document.getElementById('ollamaNumCtx').value.trim();
+  const payload = {
+    vision_model: document.getElementById('visionModel').value.trim(),
+    embed_model: document.getElementById('embedModel').value.trim(),
+    vision_prompt: document.getElementById('visionPrompt').value,
+    max_pages: parseInt(document.getElementById('maxPages').value, 10),
+    vision_concurrency: parseInt(document.getElementById('visionConcurrency').value, 10),
+    document_workers: parseInt(document.getElementById('documentWorkers').value, 10),
+    ollama_num_ctx: numCtxRaw ? parseInt(numCtxRaw, 10) : null,
+  };
+
+  if (!payload.vision_model || !payload.embed_model || !payload.vision_prompt) {
+    alert('Vision model, embed model, and vision prompt are required.');
+    return;
+  }
+  if ([payload.max_pages, payload.vision_concurrency, payload.document_workers].some(n => !Number.isFinite(n) || n < 1)) {
+    alert('Max pages, vision concurrency, and document workers must be numbers of at least 1.');
+    return;
+  }
+
+  status.textContent = 'Saving...';
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) { status.textContent = 'Failed: ' + JSON.stringify(data); return; }
+    status.textContent = 'Saved. Takes effect immediately, except Document Workers (needs a restart).';
+    status.style.color = '#81c784';
+  } catch (e) {
+    status.textContent = 'Failed: ' + e;
+    status.style.color = '#e57373';
+  }
+}
+
+loadSettings();
+"#;
+
+    Html(page_shell("/settings", "Settings", body, script, ""))
 }
