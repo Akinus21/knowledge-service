@@ -1319,14 +1319,40 @@ async function loadRecords() {
   const url = domain ? `/api/records?domain=${encodeURIComponent(domain)}` : '/api/records';
   const res = await fetch(url);
   const records = await res.json();
-  document.getElementById('recordList').innerHTML = records.length ? records.map(r =>
-    `<div class="record-row"><span>${escapeHtml(r.title)} <span style="color:#666;">(${escapeHtml(r.domain)})</span></span><button class="danger" onclick="deleteRecord('${r.id}')">Delete</button></div>`
-  ).join('') : '<p style="color:#888;">No records.</p>';
+
+  if (!Array.isArray(records) || records.length === 0) {
+    document.getElementById('recordList').innerHTML = '<p style="color:#888;">No records.</p>';
+    return;
+  }
+
+  // Group by (domain, base_title) so a multi-chunk document shows as one
+  // row with one delete action, instead of needing to delete 20 chunks
+  // individually to remove one document.
+  const docs = {};
+  for (const r of records) {
+    const key = `${r.domain}::${r.base_title || r.title}`;
+    if (!docs[key]) {
+      docs[key] = { title: r.base_title || r.title, domain: r.domain, ids: [] };
+    }
+    docs[key].ids.push(r.id);
+  }
+
+  const docList = Object.values(docs).sort((a, b) => a.title.localeCompare(b.title));
+
+  document.getElementById('recordList').innerHTML = docList.map(doc => {
+    const partsNote = doc.ids.length > 1 ? ` <span style="color:#888;font-size:0.78rem;">(${doc.ids.length} parts)</span>` : '';
+    return `<div class="record-row">
+      <span>${escapeHtml(doc.title)}${partsNote} <span style="color:#666;">(${escapeHtml(doc.domain)})</span></span>
+      <button class="danger" onclick="deleteDocument('${doc.ids.join(',')}', '${escapeHtml(doc.title).replace(/'/g,"\\'")}')">Delete</button>
+    </div>`;
+  }).join('');
 }
 
-async function deleteRecord(id) {
-  if (!confirm('Delete this record?')) return;
-  await fetch(`/api/records/${id}`, { method: 'DELETE' });
+async function deleteDocument(idsStr, title) {
+  const ids = idsStr.split(',');
+  const label = ids.length > 1 ? `"${title}" and all ${ids.length} of its parts` : `"${title}"`;
+  if (!confirm(`Delete ${label}? This cannot be undone.`)) return;
+  await Promise.all(ids.map(id => fetch(`/api/records/${id}`, { method: 'DELETE' })));
   loadRecords();
 }
 "#;

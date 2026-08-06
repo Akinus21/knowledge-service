@@ -220,11 +220,25 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
 /// in a rich-text paste) don't get mislabeled as "Page N".
 pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num: usize, label: &str) -> Result<String> {
     let prompt = "Describe this image in detail for someone who cannot see it. \
-        Transcribe all visible text verbatim. If there is a diagram, chart, or figure, \
-        describe its structure explicitly: what shapes/elements are present, how they \
-        are connected or arranged, any labels, and what the diagram appears to represent. \
-        If there is a table, describe its structure and content. Be thorough - this \
-        description is the only record of this image's visual content that will exist.";
+        Transcribe all visible text verbatim. \
+        \
+        If there is a diagram showing connected elements (a graph, flowchart, network, \
+        state machine, Petri net, or similar) — this is critical, do not summarize it \
+        loosely: identify every distinct labeled element first (list each one by its \
+        exact label). Then, separately, enumerate every single connection/arrow \
+        individually, stating explicitly which element it starts at and which element \
+        it ends at, and the direction of the arrow. Do not describe the diagram's \
+        overall shape or general impression instead of this — the exact connections are \
+        the only thing that matters for a diagram like this, and a vague description is \
+        worse than a precise but shorter one. If two elements are connected in both \
+        directions, or a connection has any special notation (weight, condition, dashed \
+        vs solid line), state that explicitly too. \
+        \
+        If there is a table, describe its structure and content precisely, row by row. \
+        \
+        Be thorough - this description is the only record of this image's visual \
+        content that will exist, and anyone using it later has no way to check it \
+        against the original image.";
 
     let started = std::time::Instant::now();
     tracing::info!("describe_image_labeled: {label} {num} starting vision call");
