@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(AppState {
         db,
         client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(180)) // vision calls can be slow
+            .timeout(std::time::Duration::from_secs(900)) // generous safety net; actual per-call timeout comes from live Settings and overrides this
             .build()?,
         config,
         settings: tokio::sync::RwLock::new(settings),
@@ -651,8 +651,8 @@ async fn update_settings(State(state): State<Arc<AppState>>, Json(new_settings):
     if new_settings.vision_prompt.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "vision_prompt cannot be empty");
     }
-    if new_settings.max_pages < 1 || new_settings.vision_concurrency < 1 || new_settings.document_workers < 1 {
-        return err_json(StatusCode::BAD_REQUEST, "max_pages, vision_concurrency, and document_workers must be at least 1");
+    if new_settings.max_pages < 1 || new_settings.vision_concurrency < 1 || new_settings.document_workers < 1 || new_settings.ollama_timeout_secs < 1 {
+        return err_json(StatusCode::BAD_REQUEST, "max_pages, vision_concurrency, document_workers, and ollama_timeout_secs must be at least 1");
     }
 
     if let Err(e) = core::save_settings(&state.db, &new_settings).await {
@@ -1447,6 +1447,9 @@ async fn settings_page() -> Html<String> {
 
   <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Ollama context length override (num_ctx) — leave blank to use each model's own default</label>
   <input type="text" id="ollamaNumCtx" placeholder="(model default)">
+
+  <label style="display:block;font-size:0.85rem;color:#aaa;margin-bottom:0.2rem;">Ollama request timeout, in seconds (per vision/embedding call) — this is what was previously a fixed 180s with no override</label>
+  <input type="text" id="ollamaTimeoutSecs" placeholder="180">
 </div>
 
 <button onclick="saveSettings()" style="margin-top:1rem;">Save Settings</button>
@@ -1468,6 +1471,7 @@ async function loadSettings() {
     document.getElementById('visionConcurrency').value = s.vision_concurrency ?? '';
     document.getElementById('documentWorkers').value = s.document_workers ?? '';
     document.getElementById('ollamaNumCtx').value = (s.ollama_num_ctx === null || s.ollama_num_ctx === undefined) ? '' : s.ollama_num_ctx;
+    document.getElementById('ollamaTimeoutSecs').value = s.ollama_timeout_secs ?? '';
     if (!DEFAULT_PROMPT) DEFAULT_PROMPT = s.vision_prompt || '';
   } catch (e) {
     document.getElementById('loadError').textContent = 'Failed to load: ' + e;
@@ -1490,14 +1494,15 @@ async function saveSettings() {
     vision_concurrency: parseInt(document.getElementById('visionConcurrency').value, 10),
     document_workers: parseInt(document.getElementById('documentWorkers').value, 10),
     ollama_num_ctx: numCtxRaw ? parseInt(numCtxRaw, 10) : null,
+    ollama_timeout_secs: parseInt(document.getElementById('ollamaTimeoutSecs').value, 10),
   };
 
   if (!payload.vision_model || !payload.embed_model || !payload.vision_prompt) {
     alert('Vision model, embed model, and vision prompt are required.');
     return;
   }
-  if ([payload.max_pages, payload.vision_concurrency, payload.document_workers].some(n => !Number.isFinite(n) || n < 1)) {
-    alert('Max pages, vision concurrency, and document workers must be numbers of at least 1.');
+  if ([payload.max_pages, payload.vision_concurrency, payload.document_workers, payload.ollama_timeout_secs].some(n => !Number.isFinite(n) || n < 1)) {
+    alert('Max pages, vision concurrency, document workers, and timeout must be numbers of at least 1.');
     return;
   }
 

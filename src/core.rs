@@ -48,6 +48,13 @@ pub struct Settings {
     /// /api/embeddings when set. Leave unset to use each model's own
     /// default context window.
     pub ollama_num_ctx: Option<i32>,
+    /// Per-request timeout for calls to Ollama (generate + embeddings), in
+    /// seconds. This used to be a fixed 180s baked into the HTTP client at
+    /// startup - a genuinely slow vision call (a large/complex page, a
+    /// slower model, provider load) could exceed that with no way to
+    /// override it short of a code change and redeploy. Now read fresh per
+    /// call from live settings.
+    pub ollama_timeout_secs: i32,
 }
 
 pub async fn init_settings_table(db: &PgPool) -> Result<()> {
@@ -61,11 +68,16 @@ pub async fn init_settings_table(db: &PgPool) -> Result<()> {
             vision_concurrency INT NOT NULL,
             document_workers INT NOT NULL,
             ollama_num_ctx INT,
+            ollama_timeout_secs INT NOT NULL DEFAULT 180,
             CHECK (id = 1)
         )",
     )
     .execute(db)
     .await?;
+    // Older deployments may already have this table without the column.
+    sqlx::query("ALTER TABLE kb_settings ADD COLUMN IF NOT EXISTS ollama_timeout_secs INT NOT NULL DEFAULT 180")
+        .execute(db)
+        .await?;
     Ok(())
 }
 
@@ -74,14 +86,14 @@ pub async fn init_settings_table(db: &PgPool) -> Result<()> {
 /// fallbacks) and persists them immediately, so the Settings page always
 /// has something real to show and edit.
 pub async fn load_settings(db: &PgPool) -> Result<Settings> {
-    let existing = sqlx::query_as::<_, (String, String, String, i32, i32, i32, Option<i32>)>(
-        "SELECT vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx FROM kb_settings WHERE id = 1",
+    let existing = sqlx::query_as::<_, (String, String, String, i32, i32, i32, Option<i32>, i32)>(
+        "SELECT vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx, ollama_timeout_secs FROM kb_settings WHERE id = 1",
     )
     .fetch_optional(db)
     .await?;
 
-    if let Some((vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx)) = existing {
-        return Ok(Settings { vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx });
+    if let Some((vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx, ollama_timeout_secs)) = existing {
+        return Ok(Settings { vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx, ollama_timeout_secs });
     }
 
     let defaults = Settings {
@@ -92,6 +104,7 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
         vision_concurrency: std::env::var("VISION_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
         document_workers: std::env::var("DOCUMENT_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
         ollama_num_ctx: std::env::var("OLLAMA_NUM_CTX").ok().and_then(|s| s.parse().ok()),
+        ollama_timeout_secs: std::env::var("OLLAMA_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(180),
     };
 
     save_settings(db, &defaults).await?;
@@ -101,11 +114,11 @@ pub async fn load_settings(db: &PgPool) -> Result<Settings> {
 
 pub async fn save_settings(db: &PgPool, settings: &Settings) -> Result<()> {
     sqlx::query(
-        "INSERT INTO kb_settings (id, vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx)
-         VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+        "INSERT INTO kb_settings (id, vision_model, embed_model, vision_prompt, max_pages, vision_concurrency, document_workers, ollama_num_ctx, ollama_timeout_secs)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (id) DO UPDATE SET
             vision_model = $1, embed_model = $2, vision_prompt = $3,
-            max_pages = $4, vision_concurrency = $5, document_workers = $6, ollama_num_ctx = $7",
+            max_pages = $4, vision_concurrency = $5, document_workers = $6, ollama_num_ctx = $7, ollama_timeout_secs = $8",
     )
     .bind(&settings.vision_model)
     .bind(&settings.embed_model)
@@ -114,6 +127,7 @@ pub async fn save_settings(db: &PgPool, settings: &Settings) -> Result<()> {
     .bind(settings.vision_concurrency)
     .bind(settings.document_workers)
     .bind(settings.ollama_num_ctx)
+    .bind(settings.ollama_timeout_secs)
     .execute(db)
     .await?;
     Ok(())
@@ -286,9 +300,9 @@ pub fn chunk_content(content: &str) -> Vec<String> {
 }
 
 pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::Vector> {
-    let (embed_model, num_ctx) = {
+    let (embed_model, num_ctx, timeout_secs) = {
         let s = state.settings.read().await;
-        (s.embed_model.clone(), s.ollama_num_ctx)
+        (s.embed_model.clone(), s.ollama_num_ctx, s.ollama_timeout_secs)
     };
 
     let mut body = json!({ "model": embed_model, "prompt": text });
@@ -299,6 +313,7 @@ pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::V
     let resp = state
         .client
         .post(format!("{}/api/embeddings", state.config.ollama_url))
+        .timeout(std::time::Duration::from_secs(timeout_secs as u64))
         .json(&body)
         .send()
         .await?;
@@ -337,13 +352,13 @@ pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page
 /// outside the document-rendering pipeline (e.g. standalone images embedded
 /// in a rich-text paste) don't get mislabeled as "Page N".
 pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num: usize, label: &str) -> Result<String> {
-    let (prompt, vision_model, num_ctx) = {
+    let (prompt, vision_model, num_ctx, timeout_secs) = {
         let s = state.settings.read().await;
-        (s.vision_prompt.clone(), s.vision_model.clone(), s.ollama_num_ctx)
+        (s.vision_prompt.clone(), s.vision_model.clone(), s.ollama_num_ctx, s.ollama_timeout_secs)
     };
 
     let started = std::time::Instant::now();
-    tracing::info!("describe_image_labeled: {label} {num} starting vision call");
+    tracing::info!("describe_image_labeled: {label} {num} starting vision call (timeout {timeout_secs}s)");
 
     const MAX_RETRIES: u32 = 4;
     let mut last_err = None;
@@ -368,6 +383,7 @@ pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num:
         let resp = match state
             .client
             .post(format!("{}/api/generate", state.config.ollama_url))
+            .timeout(std::time::Duration::from_secs(timeout_secs as u64))
             .json(&body)
             .send()
             .await
