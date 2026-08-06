@@ -72,11 +72,37 @@ async fn main() -> Result<()> {
                 match work {
                     Some(core::JobWork::File { job_id, domain_id, title, filename, bytes, ext }) => {
                         tracing::info!("worker {worker_id}: starting file job {job_id}");
-                        run_ingest_job(state.clone(), job_id, domain_id, title, filename, bytes, ext).await;
+                        let state2 = state.clone();
+                        let handle = tokio::spawn(async move {
+                            run_ingest_job(state2, job_id, domain_id, title, filename, bytes, ext).await;
+                        });
+                        if let Err(e) = handle.await {
+                            tracing::error!("worker {worker_id}: job {job_id} PANICKED: {e}");
+                            let _ = sqlx::query(
+                                "UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2",
+                            )
+                            .bind(format!("internal error (job panicked): {e}"))
+                            .bind(job_id)
+                            .execute(&state.db)
+                            .await;
+                        }
                     }
                     Some(core::JobWork::RichText { job_id, domain_id, title, html }) => {
                         tracing::info!("worker {worker_id}: starting rich-text job {job_id}");
-                        run_rich_text_job(state.clone(), job_id, domain_id, title, html).await;
+                        let state2 = state.clone();
+                        let handle = tokio::spawn(async move {
+                            run_rich_text_job(state2, job_id, domain_id, title, html).await;
+                        });
+                        if let Err(e) = handle.await {
+                            tracing::error!("worker {worker_id}: job {job_id} PANICKED: {e}");
+                            let _ = sqlx::query(
+                                "UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2",
+                            )
+                            .bind(format!("internal error (job panicked): {e}"))
+                            .bind(job_id)
+                            .execute(&state.db)
+                            .await;
+                        }
                     }
                     None => {
                         tracing::warn!("worker {worker_id}: queue closed, exiting");
