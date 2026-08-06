@@ -36,7 +36,10 @@ async fn main() -> Result<()> {
         soffice_path: std::env::var("SOFFICE_PATH").unwrap_or_else(|_| "soffice".to_string()),
         max_pages: std::env::var("MAX_PAGES").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
         vision_concurrency: std::env::var("VISION_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
+        document_workers: std::env::var("DOCUMENT_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
     };
+
+    let (job_tx, job_rx) = tokio::sync::mpsc::unbounded_channel::<core::JobWork>();
 
     let state = Arc::new(AppState {
         db,
@@ -44,7 +47,45 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(180)) // vision calls can be slow
             .build()?,
         config,
+        job_tx,
     });
+
+    // Fixed-size worker pool pulling from the shared queue. A bulk upload
+    // of many files now only ever has `document_workers` documents actually
+    // being processed (LibreOffice + vision) at once, regardless of how
+    // many were uploaded together — everything else waits in the queue.
+    // Multiple workers share one receiver via a mutex, the standard Tokio
+    // pattern for a multi-consumer queue since mpsc receivers aren't
+    // natively shareable.
+    let job_rx = Arc::new(tokio::sync::Mutex::new(job_rx));
+    let worker_count = state.config.document_workers;
+    tracing::info!("starting {worker_count} document worker(s)");
+    for worker_id in 0..worker_count {
+        let state = state.clone();
+        let job_rx = job_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let work = {
+                    let mut rx = job_rx.lock().await;
+                    rx.recv().await
+                };
+                match work {
+                    Some(core::JobWork::File { job_id, domain_id, title, filename, bytes, ext }) => {
+                        tracing::info!("worker {worker_id}: starting file job {job_id}");
+                        run_ingest_job(state.clone(), job_id, domain_id, title, filename, bytes, ext).await;
+                    }
+                    Some(core::JobWork::RichText { job_id, domain_id, title, html }) => {
+                        tracing::info!("worker {worker_id}: starting rich-text job {job_id}");
+                        run_rich_text_job(state.clone(), job_id, domain_id, title, html).await;
+                    }
+                    None => {
+                        tracing::warn!("worker {worker_id}: queue closed, exiting");
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         {
@@ -245,12 +286,12 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
         }
 
-        tracing::info!("create_record: job {job_id} created for rich-text '{title}', processing in background");
+        tracing::info!("create_record: job {job_id} created for rich-text '{title}', queued for processing");
 
-        let state = state.clone();
-        tokio::spawn(async move {
-            run_rich_text_job(state, job_id, domain_id, title, html_content).await;
-        });
+        if let Err(e) = state.job_tx.send(core::JobWork::RichText { job_id, domain_id, title, html: html_content }) {
+            tracing::error!("create_record: failed to queue rich-text job {job_id}: {e}");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to queue job");
+        }
 
         return (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response();
     }
@@ -291,15 +332,19 @@ async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multip
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
         }
 
-        tracing::info!("create_record: job {job_id} created for '{title}', processing in background");
+        tracing::info!("create_record: job {job_id} created for '{title}', queued for processing");
 
-        let state = state.clone();
-        let bytes = bytes.clone();
-        let ext = ext.clone();
-        let filename = filename.clone();
-        tokio::spawn(async move {
-            run_ingest_job(state, job_id, domain_id, title, filename, bytes, ext).await;
-        });
+        if let Err(e) = state.job_tx.send(core::JobWork::File {
+            job_id,
+            domain_id,
+            title,
+            filename: filename.clone(),
+            bytes: bytes.clone(),
+            ext: ext.clone(),
+        }) {
+            tracing::error!("create_record: failed to queue file job {job_id}: {e}");
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to queue job");
+        }
 
         return (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response();
     }
