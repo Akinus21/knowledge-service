@@ -260,7 +260,7 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
 pub fn chunk_content(content: &str) -> Vec<String> {
     const MAX_CHUNK_CHARS: usize = 3000;
 
-    if content.contains("--- Page ") {
+    let initial_chunks: Vec<String> = if content.contains("--- Page ") {
         let mut chunks = Vec::new();
         let mut current = String::new();
 
@@ -279,24 +279,63 @@ pub fn chunk_content(content: &str) -> Vec<String> {
             chunks.push(content.to_string());
         }
         chunks
-    } else if content.len() <= MAX_CHUNK_CHARS {
-        vec![content.to_string()]
     } else {
-        // Fall back to splitting on paragraph breaks, grouping up to the limit.
-        let mut chunks = Vec::new();
-        let mut current = String::new();
-        for para in content.split("\n\n") {
-            if !current.is_empty() && current.len() + para.len() > MAX_CHUNK_CHARS {
+        vec![content.to_string()]
+    };
+
+    // A page-grouped chunk above can still individually exceed
+    // MAX_CHUNK_CHARS on its own - a single page's description, now that
+    // the vision prompt asks for exhaustive detail (every connection
+    // enumerated, all text transcribed verbatim), can easily be longer
+    // than the limit by itself. This previously slipped through
+    // unbounded, causing "input length exceeds context length" embedding
+    // failures. Sub-split anything still oversized here.
+    initial_chunks
+        .into_iter()
+        .flat_map(|chunk| split_by_size(&chunk, MAX_CHUNK_CHARS))
+        .collect()
+}
+
+/// Splits text into pieces no larger than max_chars, grouping on paragraph
+/// boundaries where possible. If a single paragraph is itself larger than
+/// max_chars, it's hard-split by character count as a last resort
+/// (respecting UTF-8 character boundaries) rather than left oversized.
+fn split_by_size(text: &str, max_chars: usize) -> Vec<String> {
+    if text.len() <= max_chars {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+
+    for para in text.split("\n\n") {
+        if para.len() > max_chars {
+            if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
             }
-            current.push_str(para);
-            current.push_str("\n\n");
+            let mut start = 0;
+            while start < para.len() {
+                let mut end = (start + max_chars).min(para.len());
+                while end > start && !para.is_char_boundary(end) {
+                    end -= 1;
+                }
+                chunks.push(para[start..end].to_string());
+                start = end;
+            }
+            continue;
         }
-        if !current.is_empty() {
-            chunks.push(current);
+
+        if !current.is_empty() && current.len() + para.len() > max_chars {
+            chunks.push(std::mem::take(&mut current));
         }
-        chunks
+        current.push_str(para);
+        current.push_str("\n\n");
     }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
 }
 
 pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::Vector> {
