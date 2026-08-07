@@ -224,6 +224,25 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     .execute(db)
     .await?;
 
+    // Preserves the ORIGINAL uploaded file bytes, once per document -
+    // separate from kb_records (which only stores vision-described text,
+    // chunked). Needed for anything that has to work with the real file
+    // itself, not just its extracted content - e.g. replicating an
+    // assignment template's exact formatting by editing the real docx
+    // rather than approximating its look in a new document.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS kb_source_files (
+            id UUID PRIMARY KEY,
+            domain_id UUID NOT NULL REFERENCES kb_domains(id) ON DELETE CASCADE,
+            base_title TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            bytes BYTEA NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )",
+    )
+    .execute(db)
+    .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS kb_jobs (
             id UUID PRIMARY KEY,

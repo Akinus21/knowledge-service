@@ -153,6 +153,7 @@ async fn main() -> Result<()> {
         .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
         .route("/api/describe", post(start_describe))
+        .route("/api/source-file", get(get_source_file))
         .route("/api/jobs/:id", get(get_job))
         .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
@@ -261,6 +262,52 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
 /// Kicks off an ephemeral "describe this document" job - no domain, no
 /// title needed, nothing persisted. Called by rag-upload after it fetches
 /// an in-conversation attached file's bytes from LibreChat.
+/// Serves an original uploaded file's raw bytes for download, matched by
+/// title (case-insensitive substring) and optionally scoped to a domain.
+/// For anything that needs to work with the real file directly - e.g.
+/// Document Agent editing an assignment template's actual XML to
+/// replicate its exact formatting, rather than approximating it from the
+/// vision-described text alone.
+async fn get_source_file(State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let Some(title) = params.get("title") else {
+        return err_json(StatusCode::BAD_REQUEST, "a 'title' query parameter is required");
+    };
+    let domain = params.get("domain");
+
+    let row = if let Some(domain_name) = domain {
+        sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT sf.filename, sf.bytes FROM kb_source_files sf
+             JOIN kb_domains d ON d.id = sf.domain_id
+             WHERE d.name = $1 AND sf.base_title ILIKE '%' || $2 || '%'
+             ORDER BY sf.created_at DESC LIMIT 1",
+        )
+        .bind(domain_name)
+        .bind(title)
+        .fetch_optional(&state.db)
+        .await
+    } else {
+        sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT filename, bytes FROM kb_source_files WHERE base_title ILIKE '%' || $1 || '%'
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(title)
+        .fetch_optional(&state.db)
+        .await
+    };
+
+    match row {
+        Ok(Some((filename, bytes))) => {
+            let headers = [
+                (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+            ];
+            (headers, bytes).into_response()
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, format!("no original file found matching title '{title}'")),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
+    }
+}
+
 async fn start_describe(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut extension: Option<String> = None;
@@ -539,6 +586,25 @@ async fn run_ingest_job(
             return;
         }
     };
+
+    // Preserve the original file once, separate from the chunked text -
+    // needed for anything that has to work with the real file (e.g.
+    // replicating a template's exact formatting), not just its content.
+    let source_filename = filename.clone().unwrap_or_else(|| title.clone());
+    if let Err(e) = sqlx::query(
+        "INSERT INTO kb_source_files (id, domain_id, base_title, filename, bytes) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(domain_id)
+    .bind(&title)
+    .bind(&source_filename)
+    .bind(&bytes)
+    .execute(&state.db)
+    .await
+    {
+        // Not fatal - the text content still made it in. Log and continue.
+        tracing::error!("run_ingest_job: job {job_id} failed to store original file bytes: {e}");
+    }
 
     finish_job_with_content(state, job_id, domain_id, title, filename, content).await;
 }
