@@ -750,13 +750,27 @@ struct AddRecordRequest {
     content: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct UpdateRecordRequest {
+    /// The record's id, as returned by search_knowledge.
+    record_id: Uuid,
+    /// The full corrected content to replace the record's existing content with.
+    content: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DeleteRecordRequest {
+    /// The record's id, as returned by search_knowledge.
+    record_id: Uuid,
+}
+
 #[rmcp::tool_router]
 impl KnowledgeMcp {
     fn new(state: Arc<AppState>) -> Self {
         Self { state, tool_router: Self::tool_router() }
     }
 
-    #[rmcp::tool(description = "Search the shared knowledge base across all agents. Returns relevant text results with source title, domain, and a content snippet. Optionally scope to a specific domain.")]
+    #[rmcp::tool(description = "Search the shared knowledge base across all agents. Returns relevant text results with record id, source title, domain, and content. The id can be passed to update_record or delete_record to keep the knowledge base current. Optionally scope to a specific domain.")]
     async fn search_knowledge(
         &self,
         params: rmcp::handler::server::wrapper::Parameters<SearchRequest>,
@@ -767,8 +781,8 @@ impl KnowledgeMcp {
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let rows = if let Some(domain_name) = &req.domain {
-            sqlx::query_as::<_, (String, String, String, f64)>(
-                "SELECT r.title, d.name, r.content, (r.embedding <=> $1) as distance
+            sqlx::query_as::<_, (Uuid, String, String, String, f64)>(
+                "SELECT r.id, r.title, d.name, r.content, (r.embedding <=> $1) as distance
                  FROM kb_records r JOIN kb_domains d ON d.id = r.domain_id
                  WHERE d.name = $2 ORDER BY r.embedding <=> $1 LIMIT 5",
             )
@@ -777,8 +791,8 @@ impl KnowledgeMcp {
             .fetch_all(&self.state.db)
             .await
         } else {
-            sqlx::query_as::<_, (String, String, String, f64)>(
-                "SELECT r.title, d.name, r.content, (r.embedding <=> $1) as distance
+            sqlx::query_as::<_, (Uuid, String, String, String, f64)>(
+                "SELECT r.id, r.title, d.name, r.content, (r.embedding <=> $1) as distance
                  FROM kb_records r JOIN kb_domains d ON d.id = r.domain_id
                  ORDER BY r.embedding <=> $1 LIMIT 5",
             )
@@ -795,9 +809,9 @@ impl KnowledgeMcp {
         }
 
         let mut out = String::new();
-        for (title, domain, content, distance) in rows {
+        for (id, title, domain, content, distance) in rows {
             let relevance = 1.0 - distance;
-            out.push_str(&format!("### {title} (domain: {domain}, relevance: {relevance:.2})\n{content}\n\n"));
+            out.push_str(&format!("### {title} (id: {id}, domain: {domain}, relevance: {relevance:.2})\n{content}\n\n"));
         }
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
@@ -885,6 +899,62 @@ impl KnowledgeMcp {
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
             format!("Saved '{}' to domain '{}'", req.title, req.domain),
+        )]))
+    }
+
+    #[rmcp::tool(description = "Update an existing record's content by id (from a search_knowledge result). Use this when a previously-stored fact has changed or is outdated — search first to find the exact record id, then replace its content with the corrected version. Re-embeds automatically.")]
+    async fn update_record(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<UpdateRecordRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+
+        let embedding = core::embed_text(&self.state, &req.content)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let result = sqlx::query("UPDATE kb_records SET content = $1, embedding = $2 WHERE id = $3")
+            .bind(&req.content)
+            .bind(embedding)
+            .bind(req.record_id)
+            .execute(&self.state.db)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("update failed: {e}"), None))?;
+
+        if result.rows_affected() == 0 {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("no record found with id {}", req.record_id),
+                None,
+            ));
+        }
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+            format!("Updated record {}", req.record_id),
+        )]))
+    }
+
+    #[rmcp::tool(description = "Delete a record by id (from a search_knowledge result). Use this when a stored fact is confirmed obsolete or superseded and should be removed entirely, rather than left to conflict with current information.")]
+    async fn delete_record(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<DeleteRecordRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+
+        let result = sqlx::query("DELETE FROM kb_records WHERE id = $1")
+            .bind(req.record_id)
+            .execute(&self.state.db)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("delete failed: {e}"), None))?;
+
+        if result.rows_affected() == 0 {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("no record found with id {}", req.record_id),
+                None,
+            ));
+        }
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+            format!("Deleted record {}", req.record_id),
         )]))
     }
 }
