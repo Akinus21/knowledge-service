@@ -109,6 +109,23 @@ async fn main() -> Result<()> {
                             .await;
                         }
                     }
+                    Some(core::JobWork::Describe { job_id, bytes, ext }) => {
+                        tracing::info!("worker {worker_id}: starting describe job {job_id}");
+                        let state2 = state.clone();
+                        let handle = tokio::spawn(async move {
+                            run_describe_job(state2, job_id, bytes, ext).await;
+                        });
+                        if let Err(e) = handle.await {
+                            tracing::error!("worker {worker_id}: describe job {job_id} PANICKED: {e}");
+                            let _ = sqlx::query(
+                                "UPDATE describe_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2",
+                            )
+                            .bind(format!("internal error (job panicked): {e}"))
+                            .bind(job_id)
+                            .execute(&state.db)
+                            .await;
+                        }
+                    }
                     None => {
                         tracing::warn!("worker {worker_id}: queue closed, exiting");
                         break;
@@ -135,6 +152,7 @@ async fn main() -> Result<()> {
         .route("/api/domains", get(list_domains).post(create_domain))
         .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
+        .route("/api/describe", post(start_describe))
         .route("/api/jobs/:id", get(get_job))
         .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
@@ -238,6 +256,51 @@ async fn list_records(State(state): State<Arc<AppState>>, Query(params): Query<H
         }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
     }
+}
+
+/// Kicks off an ephemeral "describe this document" job - no domain, no
+/// title needed, nothing persisted. Called by rag-upload after it fetches
+/// an in-conversation attached file's bytes from LibreChat.
+async fn start_describe(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut extension: Option<String> = None;
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("multipart error: {e}")),
+        };
+        if field.name() == Some("file") {
+            let filename = field.file_name().map(|s| s.to_string());
+            extension = filename.as_ref().and_then(|f| f.rsplit_once('.')).map(|(_, ext)| ext.to_lowercase());
+            file_bytes = field.bytes().await.ok().map(|b| b.to_vec());
+        }
+    }
+
+    let (Some(bytes), Some(ext)) = (file_bytes, extension) else {
+        return err_json(StatusCode::BAD_REQUEST, "a 'file' field with a real filename/extension is required");
+    };
+
+    let job_id = Uuid::new_v4();
+    let insert_result = sqlx::query("INSERT INTO describe_jobs (id, status) VALUES ($1, 'processing')")
+        .bind(job_id)
+        .execute(&state.db)
+        .await;
+
+    if let Err(e) = insert_result {
+        tracing::error!("start_describe: failed to create job row: {e}");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
+    }
+
+    tracing::info!("start_describe: job {job_id} queued ({} bytes, ext={ext})", bytes.len());
+
+    if let Err(e) = state.job_tx.send(core::JobWork::Describe { job_id, bytes, ext }) {
+        tracing::error!("start_describe: failed to queue job {job_id}: {e}");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to queue job");
+    }
+
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response()
 }
 
 async fn create_record(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
@@ -511,6 +574,34 @@ async fn run_rich_text_job(
     finish_job_with_content(state, job_id, domain_id, title, None, content).await;
 }
 
+/// Runs the vision pipeline on a document and stores the resulting text
+/// directly on the describe_jobs row for retrieval - no domain, no
+/// embedding, nothing added to the searchable knowledgebase. For documents
+/// attached in-conversation that need understanding right now, not
+/// permanent storage.
+async fn run_describe_job(state: Arc<AppState>, job_id: Uuid, bytes: Vec<u8>, ext: String) {
+    tracing::info!("run_describe_job: job {job_id} starting vision ingestion ({ext})");
+
+    match core::ingest_document_to_text(&state, &bytes, &ext).await {
+        Ok(text) => {
+            tracing::info!("run_describe_job: job {job_id} succeeded ({} chars)", text.len());
+            let _ = sqlx::query("UPDATE describe_jobs SET status = 'done', result_text = $1, updated_at = now() WHERE id = $2")
+                .bind(&text)
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+        }
+        Err(e) => {
+            tracing::error!("run_describe_job: job {job_id} FAILED: {e}");
+            let _ = sqlx::query("UPDATE describe_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("document processing failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+        }
+    }
+}
+
 /// Shared tail for any background job: chunk the final plain-text content,
 /// embed and insert each chunk as its own record, then update the job row
 /// with the outcome. Used by both file-upload jobs and rich-text jobs.
@@ -764,6 +855,12 @@ struct DeleteRecordRequest {
     record_id: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct GetDescribeResultRequest {
+    /// The job id returned by rag-upload's describe_attached_document tool.
+    job_id: String,
+}
+
 #[rmcp::tool_router]
 impl KnowledgeMcp {
     fn new(state: Arc<AppState>) -> Self {
@@ -962,6 +1059,36 @@ impl KnowledgeMcp {
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
             format!("Deleted record {record_id}"),
         )]))
+    }
+
+    #[rmcp::tool(description = "Poll the status/result of a document-description job started via rag-upload's describe_attached_document tool. Returns status 'processing', 'done' (with the full described text), or 'failed' (with an error). Call this in a loop with a short pause between calls until status is done or failed - do not call once and give up if it says processing.")]
+    async fn get_describe_result(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<GetDescribeResultRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+        let job_id = Uuid::parse_str(&req.job_id)
+            .map_err(|e| rmcp::ErrorData::invalid_params(format!("'{}' is not a valid job id: {e}", req.job_id), None))?;
+
+        let row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT status, result_text, error FROM describe_jobs WHERE id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.state.db)
+        .await
+        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let Some((status, result_text, error)) = row else {
+            return Err(rmcp::ErrorData::invalid_params(format!("no describe job found with id {job_id}"), None));
+        };
+
+        let out = match status.as_str() {
+            "done" => format!("status: done\n\n{}", result_text.unwrap_or_default()),
+            "failed" => format!("status: failed\nerror: {}", error.unwrap_or_default()),
+            other => format!("status: {other} - still working, poll again shortly"),
+        };
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
     }
 }
 

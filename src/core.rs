@@ -157,6 +157,14 @@ pub enum JobWork {
         title: String,
         html: String,
     },
+    /// Describe a document's visual content and hand the text back directly
+    /// - no domain, no embedding, nothing persisted. For documents attached
+    /// in-conversation that need their diagrams understood right now.
+    Describe {
+        job_id: Uuid,
+        bytes: Vec<u8>,
+        ext: String,
+    },
 }
 
 pub struct AppState {
@@ -238,6 +246,24 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     sqlx::query("ALTER TABLE kb_jobs ADD COLUMN IF NOT EXISTS chunks_created INT")
         .execute(db)
         .await?;
+
+    // Ephemeral jobs for "describe this document and hand back the text" -
+    // no domain, no embedding, nothing persisted to kb_records. Used for
+    // documents attached directly in a conversation that need their
+    // diagrams/images understood right now, not added to the searchable
+    // knowledgebase.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS describe_jobs (
+            id UUID PRIMARY KEY,
+            status TEXT NOT NULL,
+            result_text TEXT,
+            error TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )",
+    )
+    .execute(db)
+    .await?;
 
     init_settings_table(db).await?;
 
