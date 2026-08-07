@@ -5,7 +5,7 @@ use axum::{
     extract::{Multipart, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use core::{AppState, Config};
