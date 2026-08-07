@@ -752,16 +752,16 @@ struct AddRecordRequest {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct UpdateRecordRequest {
-    /// The record's id, as returned by search_knowledge.
-    record_id: Uuid,
+    /// The record's id, as returned by search_knowledge (a UUID string).
+    record_id: String,
     /// The full corrected content to replace the record's existing content with.
     content: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct DeleteRecordRequest {
-    /// The record's id, as returned by search_knowledge.
-    record_id: Uuid,
+    /// The record's id, as returned by search_knowledge (a UUID string).
+    record_id: String,
 }
 
 #[rmcp::tool_router]
@@ -909,6 +909,9 @@ impl KnowledgeMcp {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let req = params.0;
 
+        let record_id = Uuid::parse_str(&req.record_id)
+            .map_err(|e| rmcp::ErrorData::invalid_params(format!("'{}' is not a valid record id: {e}", req.record_id), None))?;
+
         let embedding = core::embed_text(&self.state, &req.content)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
@@ -916,20 +919,20 @@ impl KnowledgeMcp {
         let result = sqlx::query("UPDATE kb_records SET content = $1, embedding = $2 WHERE id = $3")
             .bind(&req.content)
             .bind(embedding)
-            .bind(req.record_id)
+            .bind(record_id)
             .execute(&self.state.db)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(format!("update failed: {e}"), None))?;
 
         if result.rows_affected() == 0 {
             return Err(rmcp::ErrorData::invalid_params(
-                format!("no record found with id {}", req.record_id),
+                format!("no record found with id {record_id}"),
                 None,
             ));
         }
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
-            format!("Updated record {}", req.record_id),
+            format!("Updated record {record_id}"),
         )]))
     }
 
@@ -940,21 +943,24 @@ impl KnowledgeMcp {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let req = params.0;
 
+        let record_id = Uuid::parse_str(&req.record_id)
+            .map_err(|e| rmcp::ErrorData::invalid_params(format!("'{}' is not a valid record id: {e}", req.record_id), None))?;
+
         let result = sqlx::query("DELETE FROM kb_records WHERE id = $1")
-            .bind(req.record_id)
+            .bind(record_id)
             .execute(&self.state.db)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(format!("delete failed: {e}"), None))?;
 
         if result.rows_affected() == 0 {
             return Err(rmcp::ErrorData::invalid_params(
-                format!("no record found with id {}", req.record_id),
+                format!("no record found with id {record_id}"),
                 None,
             ));
         }
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
-            format!("Deleted record {}", req.record_id),
+            format!("Deleted record {record_id}"),
         )]))
     }
 }
