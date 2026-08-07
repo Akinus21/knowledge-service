@@ -861,6 +861,14 @@ struct GetDescribeResultRequest {
     job_id: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct GetDocumentByTitleRequest {
+    /// Title or filename to match (case-insensitive substring match).
+    title: String,
+    /// Optional domain name to scope the search to.
+    domain: Option<String>,
+}
+
 #[rmcp::tool_router]
 impl KnowledgeMcp {
     fn new(state: Arc<AppState>) -> Self {
@@ -1087,6 +1095,60 @@ impl KnowledgeMcp {
             "failed" => format!("status: failed\nerror: {}", error.unwrap_or_default()),
             other => format!("status: {other} - still working, poll again shortly"),
         };
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
+    }
+
+    #[rmcp::tool(description = "Fetch a document's COMPLETE content by title match, across every chunk it was split into — not a similarity-ranked subset like search_knowledge. Use this when you need the full, guaranteed-complete content of one specific known document (e.g. an assignment template by its filename or title), not a topic search. Matches on a case-insensitive substring of the title, optionally scoped to a domain. If multiple different documents match ambiguously, returns their titles so you can narrow the search rather than guessing which one was meant.")]
+    async fn get_document_by_title(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<GetDocumentByTitleRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+
+        let rows = if let Some(domain_name) = &req.domain {
+            sqlx::query_as::<_, (String, i32, String)>(
+                "SELECT r.base_title, r.chunk_index, r.content FROM kb_records r
+                 JOIN kb_domains d ON d.id = r.domain_id
+                 WHERE d.name = $1 AND r.base_title ILIKE '%' || $2 || '%'
+                 ORDER BY r.base_title, r.chunk_index",
+            )
+            .bind(domain_name)
+            .bind(&req.title)
+            .fetch_all(&self.state.db)
+            .await
+        } else {
+            sqlx::query_as::<_, (String, i32, String)>(
+                "SELECT base_title, chunk_index, content FROM kb_records
+                 WHERE base_title ILIKE '%' || $1 || '%'
+                 ORDER BY base_title, chunk_index",
+            )
+            .bind(&req.title)
+            .fetch_all(&self.state.db)
+            .await
+        }
+        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        if rows.is_empty() {
+            return Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+                format!("No document found matching '{}'.", req.title),
+            )]));
+        }
+
+        let distinct_titles: std::collections::BTreeSet<&str> = rows.iter().map(|(t, _, _)| t.as_str()).collect();
+        if distinct_titles.len() > 1 {
+            let list = distinct_titles.into_iter().collect::<Vec<_>>().join("', '");
+            return Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+                format!("Multiple documents match '{}': '{list}'. Call again with a more specific title.", req.title),
+            )]));
+        }
+
+        let full_title = &rows[0].0;
+        let mut out = format!("# {full_title} ({} chunk(s))\n\n", rows.len());
+        for (_, _, content) in &rows {
+            out.push_str(content);
+            out.push_str("\n\n");
+        }
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
     }
