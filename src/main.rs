@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
     let config = Config {
         ollama_url: std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://ollama:11434".to_string()),
         soffice_path: std::env::var("SOFFICE_PATH").unwrap_or_else(|_| "soffice".to_string()),
+        agent_search_url: std::env::var("AGENT_SEARCH_URL").unwrap_or_else(|_| "http://agent-search-api:3939".to_string()),
     };
 
     let settings = core::load_settings(&db).await?;
@@ -126,6 +127,40 @@ async fn main() -> Result<()> {
                             .await;
                         }
                     }
+                    Some(core::JobWork::WebSearch { job_id, endpoint, params }) => {
+                        tracing::info!("worker {worker_id}: starting search job {job_id} ({endpoint})");
+                        let state2 = state.clone();
+                        let handle = tokio::spawn(async move {
+                            run_web_search_job(state2, job_id, endpoint, params).await;
+                        });
+                        if let Err(e) = handle.await {
+                            tracing::error!("worker {worker_id}: search job {job_id} PANICKED: {e}");
+                            let _ = sqlx::query(
+                                "UPDATE search_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2",
+                            )
+                            .bind(format!("internal error (job panicked): {e}"))
+                            .bind(job_id)
+                            .execute(&state.db)
+                            .await;
+                        }
+                    }
+                    Some(core::JobWork::EditRichText { job_id, old_record_ids, domain_id, title, html }) => {
+                        tracing::info!("worker {worker_id}: starting edit job {job_id}");
+                        let state2 = state.clone();
+                        let handle = tokio::spawn(async move {
+                            run_edit_job(state2, job_id, old_record_ids, domain_id, title, html).await;
+                        });
+                        if let Err(e) = handle.await {
+                            tracing::error!("worker {worker_id}: edit job {job_id} PANICKED: {e}");
+                            let _ = sqlx::query(
+                                "UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2",
+                            )
+                            .bind(format!("internal error (job panicked): {e}"))
+                            .bind(job_id)
+                            .execute(&state.db)
+                            .await;
+                        }
+                    }
                     None => {
                         tracing::warn!("worker {worker_id}: queue closed, exiting");
                         break;
@@ -152,6 +187,7 @@ async fn main() -> Result<()> {
         .route("/api/domains", get(list_domains).post(create_domain))
         .route("/api/domains/:id", axum::routing::delete(delete_domain))
         .route("/api/records", get(list_records).post(create_record))
+        .route("/api/records/edit", post(start_edit))
         .route("/api/describe", post(start_describe))
         .route("/api/source-file", get(get_source_file))
         .route("/api/jobs/:id", get(get_job))
@@ -306,6 +342,74 @@ async fn get_source_file(State(state): State<Arc<AppState>>, Query(params): Quer
         Ok(None) => err_json(StatusCode::NOT_FOUND, format!("no original file found matching title '{title}'")),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
     }
+}
+
+/// Kicks off replacing an existing document's content. Takes the domain,
+/// title, new html content, and the comma-separated ids of the existing
+/// chunk records to replace (as returned by list_records). Returns
+/// immediately with a job_id, pollable via the existing GET /api/jobs/:id.
+async fn start_edit(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
+    let mut domain_name: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut html: Option<String> = None;
+    let mut record_ids: Option<String> = None;
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("multipart error: {e}")),
+        };
+        match field.name() {
+            Some("domain") => domain_name = field.text().await.ok(),
+            Some("title") => title = field.text().await.ok(),
+            Some("html") => html = field.text().await.ok(),
+            Some("record_ids") => record_ids = field.text().await.ok(),
+            _ => {}
+        }
+    }
+
+    let (Some(domain_name), Some(title), Some(html), Some(record_ids_str)) = (domain_name, title, html, record_ids) else {
+        return err_json(StatusCode::BAD_REQUEST, "domain, title, html, and record_ids are all required");
+    };
+
+    let old_record_ids: Result<Vec<Uuid>, _> = record_ids_str.split(',').map(|s| Uuid::parse_str(s.trim())).collect();
+    let Ok(old_record_ids) = old_record_ids else {
+        return err_json(StatusCode::BAD_REQUEST, "record_ids must be a comma-separated list of valid UUIDs");
+    };
+    if old_record_ids.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "record_ids cannot be empty");
+    }
+
+    let domain_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM kb_domains WHERE name = $1")
+        .bind(&domain_name)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or(None);
+    let Some(domain_id) = domain_id else {
+        return err_json(StatusCode::BAD_REQUEST, format!("domain '{domain_name}' does not exist"));
+    };
+
+    let job_id = Uuid::new_v4();
+    let insert_job = sqlx::query("INSERT INTO kb_jobs (id, status, title, domain) VALUES ($1, 'processing', $2, $3)")
+        .bind(job_id)
+        .bind(&title)
+        .bind(&domain_name)
+        .execute(&state.db)
+        .await;
+    if let Err(e) = insert_job {
+        tracing::error!("start_edit: failed to create job row: {e}");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
+    }
+
+    tracing::info!("start_edit: job {job_id} queued for '{title}' ({} old chunks to replace)", old_record_ids.len());
+
+    if let Err(e) = state.job_tx.send(core::JobWork::EditRichText { job_id, old_record_ids, domain_id, title, html }) {
+        tracing::error!("start_edit: failed to queue job {job_id}: {e}");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to queue job");
+    }
+
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "job_id": job_id, "status": "processing" }))).into_response()
 }
 
 async fn start_describe(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> impl IntoResponse {
@@ -668,6 +772,185 @@ async fn run_describe_job(state: Arc<AppState>, job_id: Uuid, bytes: Vec<u8>, ex
     }
 }
 
+/// Calls agent-search's REST API (a plain internal HTTP call to the
+/// separate agent-search-api container - the multi-process bundling
+/// question already got resolved against, this stays a clean network
+/// call) and hands the raw JSON back as text for the calling agent to
+/// read directly.
+async fn run_web_search_job(state: Arc<AppState>, job_id: Uuid, endpoint: String, params: Vec<(String, String)>) {
+    tracing::info!("run_web_search_job: job {job_id} calling agent-search /{endpoint}");
+
+    let url = format!("{}/{}", state.config.agent_search_url, endpoint);
+    let result = state.client.get(&url).query(&params).send().await;
+
+    match result {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.text().await {
+                Ok(body) => {
+                    tracing::info!("run_web_search_job: job {job_id} succeeded ({} chars)", body.len());
+                    let _ = sqlx::query("UPDATE search_jobs SET status = 'done', result_text = $1, updated_at = now() WHERE id = $2")
+                        .bind(&body)
+                        .bind(job_id)
+                        .execute(&state.db)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = sqlx::query("UPDATE search_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                        .bind(format!("failed reading agent-search response body: {e}"))
+                        .bind(job_id)
+                        .execute(&state.db)
+                        .await;
+                }
+            }
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::error!("run_web_search_job: job {job_id} agent-search returned {status}: {body}");
+            let _ = sqlx::query("UPDATE search_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("agent-search returned {status}: {body}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+        }
+        Err(e) => {
+            tracing::error!("run_web_search_job: job {job_id} request failed: {e}");
+            let _ = sqlx::query("UPDATE search_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("request to agent-search failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+        }
+    }
+}
+
+/// Replaces an existing document's content. The new content is fully
+/// processed, chunked, and embedded BEFORE any old record is deleted -
+/// if processing fails partway, the original document is untouched
+/// rather than left half-deleted.
+async fn run_edit_job(
+    state: Arc<AppState>,
+    job_id: Uuid,
+    old_record_ids: Vec<Uuid>,
+    domain_id: Uuid,
+    title: String,
+    html: String,
+) {
+    tracing::info!("run_edit_job: job {job_id} processing edited content for '{title}'");
+
+    let content = match core::process_rich_html(&state, &html).await {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::error!("run_edit_job: job {job_id} FAILED: {e}");
+            let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                .bind(format!("edit processing failed: {e}"))
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+            return;
+        }
+    };
+
+    let chunks = core::chunk_content(&content);
+    tracing::info!("run_edit_job: job {job_id} split into {} chunk(s)", chunks.len());
+
+    // Build every new chunk's embedding BEFORE touching the old records.
+    let mut prepared: Vec<(String, pgvector::Vector, String)> = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let chunk_title = if chunks.len() > 1 {
+            format!("{title} (part {}/{})", i + 1, chunks.len())
+        } else {
+            title.clone()
+        };
+        match core::embed_text(&state, chunk).await {
+            Ok(embedding) => prepared.push((chunk_title, embedding, chunk.clone())),
+            Err(e) => {
+                tracing::error!("run_edit_job: job {job_id} embedding FAILED for chunk {}: {e} - aborting, original document left untouched", i + 1);
+                let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+                    .bind(format!("embedding failed on chunk {} - original document was not modified: {e}", i + 1))
+                    .bind(job_id)
+                    .execute(&state.db)
+                    .await;
+                return;
+            }
+        }
+    }
+
+    if prepared.is_empty() {
+        tracing::error!("run_edit_job: job {job_id} produced no chunks - aborting, original document left untouched");
+        let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+            .bind("edited content produced no chunks - original document was not modified")
+            .bind(job_id)
+            .execute(&state.db)
+            .await;
+        return;
+    }
+
+    // Everything succeeded - now, and only now, replace the old records.
+    if let Err(e) = sqlx::query("DELETE FROM kb_records WHERE id = ANY($1)")
+        .bind(&old_record_ids)
+        .execute(&state.db)
+        .await
+    {
+        tracing::error!("run_edit_job: job {job_id} failed to delete old records: {e}");
+        let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+            .bind(format!("failed to replace old content: {e}"))
+            .bind(job_id)
+            .execute(&state.db)
+            .await;
+        return;
+    }
+
+    let mut first_record_id: Option<Uuid> = None;
+    let mut inserted = 0;
+    for (i, (chunk_title, embedding, chunk)) in prepared.into_iter().enumerate() {
+        let record_id = Uuid::new_v4();
+        let insert_result = sqlx::query(
+            "INSERT INTO kb_records (id, domain_id, title, base_title, chunk_index, filename, content, embedding) VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)",
+        )
+        .bind(record_id)
+        .bind(domain_id)
+        .bind(&chunk_title)
+        .bind(&title)
+        .bind((i + 1) as i32)
+        .bind(&chunk)
+        .bind(embedding)
+        .execute(&state.db)
+        .await;
+
+        match insert_result {
+            Ok(_) => {
+                if first_record_id.is_none() {
+                    first_record_id = Some(record_id);
+                }
+                inserted += 1;
+            }
+            Err(e) => tracing::error!("run_edit_job: job {job_id} DB insert FAILED for chunk {}: {e}", i + 1),
+        }
+    }
+
+    if inserted == 0 {
+        tracing::error!("run_edit_job: job {job_id} FAILED to insert any new chunks after deleting old ones - document is now gone, needs manual re-creation");
+        let _ = sqlx::query("UPDATE kb_jobs SET status = 'failed', error = $1, updated_at = now() WHERE id = $2")
+            .bind("critical: old content deleted but new content failed to insert - please re-add this document")
+            .bind(job_id)
+            .execute(&state.db)
+            .await;
+        return;
+    }
+
+    tracing::info!("run_edit_job: job {job_id} SUCCESS, {inserted} new chunk(s)");
+    let _ = sqlx::query(
+        "UPDATE kb_jobs SET status = 'done', record_id = $1, content_length = $2, chunks_created = $3, updated_at = now() WHERE id = $4",
+    )
+    .bind(first_record_id)
+    .bind(content.len() as i32)
+    .bind(inserted)
+    .bind(job_id)
+    .execute(&state.db)
+    .await;
+}
+
 /// Shared tail for any background job: chunk the final plain-text content,
 /// embed and insert each chunk as its own record, then update the job row
 /// with the outcome. Used by both file-upload jobs and rich-text jobs.
@@ -928,6 +1211,32 @@ struct GetDescribeResultRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SearchWebRequest {
+    /// The search query.
+    query: String,
+    /// Search style: "general" (default), "deep" (query expansion, more
+    /// thorough, slower), "extract" (search plus inline page content in
+    /// one call), "academic", "news", "code", or "reference".
+    #[serde(default)]
+    mode: Option<String>,
+    /// Number of results to return.
+    #[serde(default)]
+    count: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct GetSearchResultRequest {
+    /// The job id returned by search_web or read_url.
+    job_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ReadUrlRequest {
+    /// The URL to read.
+    url: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct GetDocumentByTitleRequest {
     /// Title or filename to match (case-insensitive substring match).
     title: String,
@@ -1163,6 +1472,100 @@ impl KnowledgeMcp {
         };
 
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
+    }
+
+    #[rmcp::tool(description = "STATUS: processing - this starts a live web search (self-hosted, free, no API key or quota - not Tavily). Required next steps: 1) wait a few seconds, 2) call get_search_result with the returned job_id, 3) if status is 'processing', wait and call again, repeating until status is 'done' or 'failed' - do not stop after one check. mode picks the search style: 'general' (default, broad web), 'deep' (query expansion, more thorough, slower), 'extract' (search plus inline page content in one call), 'academic', 'news', 'code', or 'reference'. This is the tool to use instead of any Tavily-based research tool when that quota is exhausted or unavailable.")]
+    async fn search_web(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<SearchWebRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+        let job_id = Uuid::new_v4();
+
+        let (endpoint, mut params_vec) = match req.mode.as_deref() {
+            Some("deep") => ("search/deep".to_string(), vec![]),
+            Some("extract") => ("search/extract".to_string(), vec![]),
+            Some(other @ ("academic" | "news" | "code" | "reference")) => {
+                ("search".to_string(), vec![("mode".to_string(), other.to_string())])
+            }
+            _ => ("search".to_string(), vec![]),
+        };
+        params_vec.push(("q".to_string(), req.query.clone()));
+        if let Some(count) = req.count {
+            params_vec.push(("count".to_string(), count.to_string()));
+        }
+
+        let insert_result = sqlx::query("INSERT INTO search_jobs (id, status) VALUES ($1, 'processing')")
+            .bind(job_id)
+            .execute(&self.state.db)
+            .await;
+        if let Err(e) = insert_result {
+            return Err(rmcp::ErrorData::internal_error(format!("failed to create job: {e}"), None));
+        }
+
+        if let Err(e) = self.state.job_tx.send(core::JobWork::WebSearch { job_id, endpoint, params: params_vec }) {
+            return Err(rmcp::ErrorData::internal_error(format!("failed to queue search job: {e}"), None));
+        }
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(format!(
+            "STATUS: processing. job_id: {job_id}. Required next steps: 1) wait a few seconds, 2) call get_search_result with job_id=\"{job_id}\", 3) if status is 'processing', wait and call again, repeating until status is 'done' or 'failed'. Do not present anything to the user before that point."
+        ))]))
+    }
+
+    #[rmcp::tool(description = "Poll the status/result of a search job started by search_web or read_url. Returns status 'processing', 'done' (with the full JSON result from agent-search), or 'failed' (with an error). Call this in a loop with a short pause between calls until status is done or failed - do not call once and give up if it says processing.")]
+    async fn get_search_result(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<GetSearchResultRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+        let job_id = Uuid::parse_str(&req.job_id)
+            .map_err(|e| rmcp::ErrorData::invalid_params(format!("'{}' is not a valid job id: {e}", req.job_id), None))?;
+
+        let row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT status, result_text, error FROM search_jobs WHERE id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.state.db)
+        .await
+        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let Some((status, result_text, error)) = row else {
+            return Err(rmcp::ErrorData::invalid_params(format!("no search job found with id {job_id}"), None));
+        };
+
+        let out = match status.as_str() {
+            "done" => format!("status: done\n\n{}", result_text.unwrap_or_default()),
+            "failed" => format!("status: failed\nerror: {}", error.unwrap_or_default()),
+            other => format!("status: {other} - still working, poll again shortly"),
+        };
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(out)]))
+    }
+
+    #[rmcp::tool(description = "STATUS: processing - starts reading a specific URL's content (self-hosted, escalating extraction: direct fetch, readability scoring, Wayback Machine fallback, etc). Required next steps: 1) wait a few seconds, 2) call get_search_result with the returned job_id, 3) repeat until status is 'done' or 'failed'.")]
+    async fn read_url(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<ReadUrlRequest>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let req = params.0;
+        let job_id = Uuid::new_v4();
+
+        let insert_result = sqlx::query("INSERT INTO search_jobs (id, status) VALUES ($1, 'processing')")
+            .bind(job_id)
+            .execute(&self.state.db)
+            .await;
+        if let Err(e) = insert_result {
+            return Err(rmcp::ErrorData::internal_error(format!("failed to create job: {e}"), None));
+        }
+
+        let params_vec = vec![("url".to_string(), req.url.clone())];
+        if let Err(e) = self.state.job_tx.send(core::JobWork::WebSearch { job_id, endpoint: "read".to_string(), params: params_vec }) {
+            return Err(rmcp::ErrorData::internal_error(format!("failed to queue read job: {e}"), None));
+        }
+
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(format!(
+            "STATUS: processing. job_id: {job_id}. Required next steps: 1) wait a few seconds, 2) call get_search_result with job_id=\"{job_id}\", 3) if status is 'processing', wait and call again, repeating until status is 'done' or 'failed'. Do not present anything to the user before that point."
+        ))]))
     }
 
     #[rmcp::tool(description = "Fetch a document's COMPLETE content by title match, across every chunk it was split into — not a similarity-ranked subset like search_knowledge. Use this when you need the full, guaranteed-complete content of one specific known document (e.g. an assignment template by its filename or title), not a topic search. Matches on a case-insensitive substring of the title, optionally scoped to a domain. If multiple different documents match ambiguously, returns their titles so you can narrow the search rather than guessing which one was meant.")]
@@ -1476,9 +1879,13 @@ async fn manage_page() -> Html<String> {
 
   <h3>Paste text directly</h3>
   <p class="subtext" style="margin-top:0;">Rich text and images supported — pasted or inserted images are run through the same vision pipeline as uploaded documents, so their content becomes searchable too.</p>
+  <div id="editModeNotice" style="display:none;background:#2a2a1a;border:1px solid #665;border-radius:4px;padding:0.5rem 0.7rem;margin-bottom:0.6rem;font-size:0.85rem;color:#dd8;">
+    Editing an existing document — saving will replace its current content. <a href="#" onclick="cancelEdit(); return false;" style="color:#8cf;">Cancel edit</a>
+  </div>
   <input type="text" id="recordTitle" placeholder="Title">
   <div id="recordEditor" style="background:#161616;border:1px solid #333;border-top:none;min-height:160px;margin-bottom:0.6rem;color:#eee;"></div>
-  <button onclick="createTextRecord()">Add Record</button>
+  <button id="addRecordBtn" onclick="createTextRecord()">Add Record</button>
+  <button id="saveEditBtn" onclick="saveEdit()" style="display:none;">Save Edit</button>
   <div id="textUploadStatus" style="margin-top:0.5rem;font-size:0.85rem;"></div>
 
   <h3 style="margin-top:1.5rem;">Upload files (bulk supported)</h3>
@@ -1695,8 +2102,8 @@ async function loadRecords() {
   }
 
   // Group by (domain, base_title) so a multi-chunk document shows as one
-  // row with one delete action, instead of needing to delete 20 chunks
-  // individually to remove one document.
+  // row with one delete/edit action, instead of needing to touch 20
+  // chunks individually to change one document.
   const docs = {};
   for (const r of records) {
     const key = `${r.domain}::${r.base_title || r.title}`;
@@ -1710,9 +2117,15 @@ async function loadRecords() {
 
   document.getElementById('recordList').innerHTML = docList.map(doc => {
     const partsNote = doc.ids.length > 1 ? ` <span style="color:#888;font-size:0.78rem;">(${doc.ids.length} parts)</span>` : '';
+    const idsAttr = doc.ids.join(',');
+    const titleEsc = escapeHtml(doc.title).replace(/'/g,"\\'");
+    const domainEsc = escapeHtml(doc.domain).replace(/'/g,"\\'");
     return `<div class="record-row">
       <span>${escapeHtml(doc.title)}${partsNote} <span style="color:#666;">(${escapeHtml(doc.domain)})</span></span>
-      <button class="danger" onclick="deleteDocument('${doc.ids.join(',')}', '${escapeHtml(doc.title).replace(/'/g,"\\'")}')">Delete</button>
+      <span>
+        <button class="secondary" onclick="editDocument('${idsAttr}', '${titleEsc}', '${domainEsc}')">Edit</button>
+        <button class="danger" onclick="deleteDocument('${idsAttr}', '${titleEsc}')">Delete</button>
+      </span>
     </div>`;
   }).join('');
 }
@@ -1723,6 +2136,72 @@ async function deleteDocument(idsStr, title) {
   if (!confirm(`Delete ${label}? This cannot be undone.`)) return;
   await Promise.all(ids.map(id => fetch(`/api/records/${id}`, { method: 'DELETE' })));
   loadRecords();
+}
+
+let editingRecordIds = null;
+let editingOriginalTitle = null;
+
+async function editDocument(idsStr, title, domainName) {
+  const ids = idsStr.split(',');
+  // Fetch and concatenate every chunk in order, same as the Knowledge Base
+  // page's expand view - this is the full current content to edit.
+  const results = await Promise.all(ids.map(id => fetch(`/api/records/${id}`).then(r => r.json())));
+  const fullContent = results.map(r => r.content || '').join('\n\n');
+
+  editingRecordIds = ids;
+  editingOriginalTitle = title;
+
+  document.getElementById('uploadDomain').value = domainName;
+  document.getElementById('recordTitle').value = title;
+  quill.setText(fullContent);
+
+  document.getElementById('editModeNotice').style.display = 'block';
+  document.getElementById('addRecordBtn').style.display = 'none';
+  document.getElementById('saveEditBtn').style.display = 'inline-block';
+
+  document.getElementById('recordEditor').scrollIntoView({ behavior: 'smooth' });
+}
+
+function cancelEdit() {
+  editingRecordIds = null;
+  editingOriginalTitle = null;
+  document.getElementById('recordTitle').value = '';
+  quill.setContents([]);
+  document.getElementById('editModeNotice').style.display = 'none';
+  document.getElementById('addRecordBtn').style.display = 'inline-block';
+  document.getElementById('saveEditBtn').style.display = 'none';
+}
+
+async function saveEdit() {
+  const domain = document.getElementById('uploadDomain').value;
+  const title = document.getElementById('recordTitle').value.trim();
+  const html = quill.root.innerHTML;
+  const status = document.getElementById('textUploadStatus');
+  if (!domain || !title) { alert('Domain and title are required.'); return; }
+  if (!editingRecordIds || editingRecordIds.length === 0) { alert('No document is currently being edited.'); return; }
+
+  const form = new FormData();
+  form.append('domain', domain);
+  form.append('title', title);
+  form.append('html', html);
+  form.append('record_ids', editingRecordIds.join(','));
+  status.textContent = 'Saving edit...';
+
+  try {
+    const res = await fetch('/api/records/edit', { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) { status.textContent = 'Failed: ' + JSON.stringify(data); return; }
+
+    const fakeLine = { textContent: '', style: {} };
+    status.textContent = 'Processing edit (this can take a while if images were included)...';
+    await pollJob(data.job_id, fakeLine, title);
+    status.textContent = fakeLine.textContent.replace('✓', 'Saved:').replace('✗', 'Failed:');
+
+    cancelEdit();
+    loadRecords();
+  } catch (e) {
+    status.textContent = 'Failed: ' + e;
+  }
 }
 "#;
 

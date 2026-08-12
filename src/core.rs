@@ -5,8 +5,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub struct Config {
-    pub ollama_url: String,   // e.g. http://ollama:11434
-    pub soffice_path: String, // e.g. soffice
+    pub ollama_url: String,      // e.g. http://ollama:11434
+    pub soffice_path: String,    // e.g. soffice
+    pub agent_search_url: String, // e.g. http://agent-search-api:3939
 }
 
 pub const DEFAULT_VISION_PROMPT: &str = "Describe this image in detail for someone who cannot see it. \
@@ -165,6 +166,30 @@ pub enum JobWork {
         bytes: Vec<u8>,
         ext: String,
     },
+    /// Replace an existing document's content, re-processing any new
+    /// embedded images through vision. The old chunk records aren't
+    /// deleted until the new content is fully ready, so a failure here
+    /// never leaves the user with nothing.
+    EditRichText {
+        job_id: Uuid,
+        old_record_ids: Vec<Uuid>,
+        domain_id: Uuid,
+        title: String,
+        html: String,
+    },
+    /// Performs a web search or URL read via agent-search, handing the
+    /// result back directly - ephemeral like Describe, no domain/embedding.
+    /// Async for the same reason Describe is: agent-search's /search/deep
+    /// and /read endpoints can legitimately take a while, and a
+    /// synchronous MCP call risks the same undocumented proxy timeout
+    /// that hit several other tools tonight.
+    WebSearch {
+        job_id: Uuid,
+        /// Which agent-search endpoint to call, e.g. "search", "search/deep", "read".
+        endpoint: String,
+        /// Query params to pass through as-is.
+        params: Vec<(String, String)>,
+    },
 }
 
 pub struct AppState {
@@ -273,6 +298,22 @@ pub async fn init_schema(db: &PgPool) -> Result<()> {
     // knowledgebase.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS describe_jobs (
+            id UUID PRIMARY KEY,
+            status TEXT NOT NULL,
+            result_text TEXT,
+            error TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )",
+    )
+    .execute(db)
+    .await?;
+
+    // Ephemeral jobs for web search / URL reads via agent-search - same
+    // shape as describe_jobs, kept separate for a clearer name given a
+    // different source (agent-search, not vision processing).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS search_jobs (
             id UUID PRIMARY KEY,
             status TEXT NOT NULL,
             result_text TEXT,
