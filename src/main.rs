@@ -2,7 +2,7 @@ mod core;
 
 use anyhow::Result;
 use axum::{
-    extract::{Multipart, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json},
     routing::{get, post},
@@ -193,6 +193,8 @@ async fn main() -> Result<()> {
         .route("/api/jobs/:id", get(get_job))
         .route("/api/records/:id", get(get_record).delete(delete_record))
         .route("/api/search", get(search))
+        .route("/api/web-search", get(start_web_search_http))
+        .route("/api/web-search/:id", get(get_web_search_status_http))
         .route("/api/settings", get(get_settings).post(update_settings))
         .nest_service("/mcp", mcp_service)
         .layer(axum::extract::DefaultBodyLimit::max(200 * 1024 * 1024))
@@ -1158,6 +1160,62 @@ async fn search(State(state): State<Arc<AppState>>, Query(params): Query<HashMap
     }
 }
 
+/// Kicks off a web search job for the browser frontend - same underlying
+/// job system (search_jobs table, JobWork::WebSearch) the MCP search_web
+/// tool uses, just a plain HTTP entry point instead of an MCP call.
+async fn start_web_search_http(State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let Some(query) = params.get("query").cloned() else {
+        return err_json(StatusCode::BAD_REQUEST, "query param required");
+    };
+
+    let job_id = Uuid::new_v4();
+    let insert_result = sqlx::query("INSERT INTO search_jobs (id, status) VALUES ($1, 'processing')")
+        .bind(job_id)
+        .execute(&state.db)
+        .await;
+    if let Err(e) = insert_result {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to create job: {e}"));
+    }
+
+    let params_vec = vec![("q".to_string(), query), ("count".to_string(), "6".to_string())];
+    if let Err(e) = state.job_tx.send(core::JobWork::WebSearch { job_id, endpoint: "search".to_string(), params: params_vec }) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to queue job: {e}"));
+    }
+
+    Json(json!({ "ok": true, "job_id": job_id })).into_response()
+}
+
+/// Polls a web search job for the browser frontend - returns parsed
+/// results directly once done, so the frontend doesn't need to know
+/// agent-search's raw JSON shape itself.
+async fn get_web_search_status_http(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT status, result_text, error FROM search_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await;
+
+    match row {
+        Ok(Some((status, result_text, error))) => {
+            if status == "done" {
+                let parsed: Value = result_text
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(json!({}));
+                let results = parsed.get("results").cloned().unwrap_or(json!([]));
+                Json(json!({ "status": "done", "results": results })).into_response()
+            } else if status == "failed" {
+                Json(json!({ "status": "failed", "error": error })).into_response()
+            } else {
+                Json(json!({ "status": status })).into_response()
+            }
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "no job found with that id"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("query failed: {e}")),
+    }
+}
+
 // ---------- MCP tools ----------
 
 #[derive(Clone)]
@@ -1736,7 +1794,7 @@ fn page_shell(active: &str, title: &str, body: &str, script: &str, extra_head: &
 async fn search_page() -> Html<String> {
     let body = r#"
 <div class="search-hero" id="hero">
-  <h1>Search the knowledge base</h1>
+  <h1>Search</h1>
   <div class="search-bar">
     <input type="text" id="searchQuery" placeholder="Search..." onkeydown="if(event.key==='Enter') doSearch()">
     <select id="searchDomain"></select>
@@ -1749,6 +1807,13 @@ async fn search_page() -> Html<String> {
     let script = r#"
 populateDomainSelect('searchDomain', true);
 
+function resultBlock(title, meta, snippet, url) {
+  const heading = url
+    ? `<h3><a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(title)}</a></h3>`
+    : `<h3>${escapeHtml(title)}</h3>`;
+  return `<div class="result">${heading}<div class="meta">${meta}</div><div>${escapeHtml(snippet)}</div></div>`;
+}
+
 async function doSearch() {
   const query = document.getElementById('searchQuery').value.trim();
   const domain = document.getElementById('searchDomain').value;
@@ -1756,23 +1821,85 @@ async function doSearch() {
 
   document.getElementById('hero').classList.add('searched');
 
-  const url = `/api/search?query=${encodeURIComponent(query)}` + (domain ? `&domain=${encodeURIComponent(domain)}` : '');
   const results = document.getElementById('results');
-  results.innerHTML = '<p style="color:#888;">Searching...</p>';
-  try {
-    const res = await fetch(url);
-    const data = await res.json();
-    if (!Array.isArray(data)) { results.innerHTML = `<p class="subtext">Error: ${escapeHtml(JSON.stringify(data))}</p>`; return; }
-    results.innerHTML = data.length ? data.map(r =>
-      `<div class="result"><h3>${escapeHtml(r.title)}</h3><div class="meta">domain: ${escapeHtml(r.domain)} — relevance: ${r.relevance.toFixed(2)}</div><div>${escapeHtml(r.snippet)}${r.snippet.length >= 1000 ? '...' : ''}</div></div>`
+  results.innerHTML = `
+    <div class="search-columns">
+      <div>
+        <h2 class="search-col-heading">From your knowledge base</h2>
+        <div id="kbResults"><p style="color:#888;">Searching...</p></div>
+      </div>
+      <div>
+        <h2 class="search-col-heading">From the web</h2>
+        <div id="webResults"><p style="color:#888;">Searching...</p></div>
+      </div>
+    </div>
+  `;
+
+  // Knowledge base search is synchronous and fast - render it as soon as it's back.
+  const kbUrl = `/api/search?query=${encodeURIComponent(query)}` + (domain ? `&domain=${encodeURIComponent(domain)}` : '');
+  fetch(kbUrl).then(r => r.json()).then(data => {
+    const kbDiv = document.getElementById('kbResults');
+    if (!Array.isArray(data)) { kbDiv.innerHTML = `<p class="subtext">Error: ${escapeHtml(JSON.stringify(data))}</p>`; return; }
+    kbDiv.innerHTML = data.length ? data.map(r =>
+      resultBlock(r.title, `domain: ${escapeHtml(r.domain)} — relevance: ${r.relevance.toFixed(2)}`, r.snippet + (r.snippet.length >= 1000 ? '...' : ''), null)
     ).join('') : '<p style="color:#888;">No results.</p>';
+  }).catch(e => {
+    document.getElementById('kbResults').innerHTML = `<p class="subtext">Failed: ${escapeHtml(String(e))}</p>`;
+  });
+
+  // Web search is async (agent-search can genuinely take a few seconds) -
+  // start the job, then poll until it's done, same pattern used elsewhere
+  // in this app for slow background work.
+  try {
+    const startRes = await fetch(`/api/web-search?query=${encodeURIComponent(query)}`);
+    const startData = await startRes.json();
+    if (!startData.job_id) {
+      document.getElementById('webResults').innerHTML = `<p class="subtext">Failed to start web search.</p>`;
+      return;
+    }
+    pollWebSearch(startData.job_id);
   } catch (e) {
-    results.innerHTML = `<p class="subtext">Failed: ${escapeHtml(String(e))}</p>`;
+    document.getElementById('webResults').innerHTML = `<p class="subtext">Failed: ${escapeHtml(String(e))}</p>`;
   }
+}
+
+async function pollWebSearch(jobId) {
+  const webDiv = document.getElementById('webResults');
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const res = await fetch(`/api/web-search/${jobId}`);
+      const data = await res.json();
+      if (data.status === 'done') {
+        const results = data.results || [];
+        webDiv.innerHTML = results.length ? results.map(r =>
+          resultBlock(r.title, escapeHtml(r.url || ''), r.snippet || r.content || '', r.url)
+        ).join('') : '<p style="color:#888;">No web results.</p>';
+        return;
+      }
+      if (data.status === 'failed') {
+        webDiv.innerHTML = `<p class="subtext">Web search failed: ${escapeHtml(data.error || 'unknown error')}</p>`;
+        return;
+      }
+      // still processing - keep polling
+    } catch (e) {
+      webDiv.innerHTML = `<p class="subtext">Failed: ${escapeHtml(String(e))}</p>`;
+      return;
+    }
+  }
+  webDiv.innerHTML = '<p class="subtext">Web search is taking longer than expected.</p>';
 }
 "#;
 
-    Html(page_shell("/", "Search", body, script, ""))
+    let extra_head = r#"
+<style>
+.search-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; margin-top: 1rem; }
+.search-col-heading { font-size: 1rem; color: #aaa; font-weight: 600; margin-bottom: 0.75rem; border-bottom: 1px solid #333; padding-bottom: 0.4rem; }
+@media (max-width: 800px) { .search-columns { grid-template-columns: 1fr; } }
+</style>
+"#;
+
+    Html(page_shell("/", "Search", body, script, extra_head))
 }
 
 // ---------- Page 2: Knowledge Base (grouped by domain) ----------
