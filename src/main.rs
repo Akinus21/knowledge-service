@@ -1880,7 +1880,7 @@ async fn manage_page() -> Html<String> {
   <h3>Paste text directly</h3>
   <p class="subtext" style="margin-top:0;">Rich text and images supported — pasted or inserted images are run through the same vision pipeline as uploaded documents, so their content becomes searchable too.</p>
   <div id="editModeNotice" style="display:none;background:#2a2a1a;border:1px solid #665;border-radius:4px;padding:0.5rem 0.7rem;margin-bottom:0.6rem;font-size:0.85rem;color:#dd8;">
-    Editing an existing document — saving will replace its current content. <a href="#" onclick="cancelEdit(); return false;" style="color:#8cf;">Cancel edit</a>
+    Editing an existing document — saving will replace its current content. <a onclick="cancelEdit(); return false;" style="color:#8cf;cursor:pointer;">Cancel edit</a>
   </div>
   <input type="text" id="recordTitle" placeholder="Title">
   <div id="recordEditor" style="background:#161616;border:1px solid #333;border-top:none;min-height:160px;margin-bottom:0.6rem;color:#eee;"></div>
