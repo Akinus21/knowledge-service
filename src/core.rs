@@ -369,23 +369,12 @@ pub fn chunk_content(content: &str) -> Vec<String> {
         vec![content.to_string()]
     };
 
-    // A page-grouped chunk above can still individually exceed
-    // MAX_CHUNK_CHARS on its own - a single page's description, now that
-    // the vision prompt asks for exhaustive detail (every connection
-    // enumerated, all text transcribed verbatim), can easily be longer
-    // than the limit by itself. This previously slipped through
-    // unbounded, causing "input length exceeds context length" embedding
-    // failures. Sub-split anything still oversized here.
     initial_chunks
         .into_iter()
         .flat_map(|chunk| split_by_size(&chunk, MAX_CHUNK_CHARS))
         .collect()
 }
 
-/// Splits text into pieces no larger than max_chars, grouping on paragraph
-/// boundaries where possible. If a single paragraph is itself larger than
-/// max_chars, it's hard-split by character count as a last resort
-/// (respecting UTF-8 character boundaries) rather than left oversized.
 fn split_by_size(text: &str, max_chars: usize) -> Vec<String> {
     if text.len() <= max_chars {
         return vec![text.to_string()];
@@ -465,17 +454,10 @@ pub async fn embed_text(state: &Arc<AppState>, text: &str) -> Result<pgvector::V
     Ok(pgvector::Vector::from(embedding))
 }
 
-/// Describes a single page image via the vision model. This is the ONLY
-/// place in the whole pipeline that needs a vision-capable model - every
-/// consumer downstream of this (search, any LibreChat agent) only ever
-/// sees the resulting text description, never the image itself.
 pub async fn describe_page_image(state: &Arc<AppState>, page_b64_png: &str, page_num: usize) -> Result<String> {
     describe_image_labeled(state, page_b64_png, page_num, "Page").await
 }
 
-/// Same as describe_page_image, but with a configurable label so callers
-/// outside the document-rendering pipeline (e.g. standalone images embedded
-/// in a rich-text paste) don't get mislabeled as "Page N".
 pub async fn describe_image_labeled(state: &Arc<AppState>, image_b64: &str, num: usize, label: &str) -> Result<String> {
     let (prompt, vision_model, num_ctx, timeout_secs) = {
         let s = state.settings.read().await;
@@ -555,65 +537,67 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
     let input_path = format!("{work_dir}/input.{extension}");
     tokio::fs::write(&input_path, doc_bytes).await?;
 
-    // Headless LibreOffice is well known to hang indefinitely, especially
-    // on a container's first-ever conversion, or when concurrent/repeated
-    // invocations contend over the same default user profile directory.
-    // Both problems are fixed by (a) giving every invocation its own
-    // isolated profile directory via -env:UserInstallation, and (b) a hard
-    // timeout so a hang produces a real, logged error instead of the
-    // request just hanging forever with no way to diagnose it.
     const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let profile_dir = format!("{work_dir}/profile");
 
-    tracing::info!("render_document_pages: starting soffice conversion (timeout {}s)", COMMAND_TIMEOUT.as_secs());
+    // If the input is already a PDF, skip soffice entirely - there is
+    // nothing to convert, and running a PDF through soffice's own
+    // --convert-to pdf (import + re-export through its PDF filters) is a
+    // real, documented source of hangs on certain PDFs (embedded fonts,
+    // forms, unusual structure), not just a wasted step. Go straight to
+    // pdftoppm on the original file.
+    let pdf_path = if extension.eq_ignore_ascii_case("pdf") {
+        tracing::info!("render_document_pages: input is already a PDF, skipping soffice conversion");
+        input_path.clone()
+    } else {
+        tracing::info!("render_document_pages: starting soffice conversion (timeout {}s)", COMMAND_TIMEOUT.as_secs());
 
-    // Convert to PDF first (soffice handles docx/pptx/xlsx/odt/etc uniformly this way).
-    let convert_result = tokio::time::timeout(
-        COMMAND_TIMEOUT,
-        tokio::process::Command::new(&state.config.soffice_path)
-            .args([
-                "--headless",
-                &format!("-env:UserInstallation=file://{profile_dir}"),
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                &work_dir,
-                &input_path,
-            ])
-            .output(),
-    )
-    .await;
+        let convert_result = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::process::Command::new(&state.config.soffice_path)
+                .args([
+                    "--headless",
+                    &format!("-env:UserInstallation=file://{profile_dir}"),
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    &work_dir,
+                    &input_path,
+                ])
+                .output(),
+        )
+        .await;
 
-    let convert_output = match convert_result {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            let _ = tokio::fs::remove_dir_all(&work_dir).await;
-            return Err(anyhow!("failed to spawn soffice: {e}"));
-        }
-        Err(_) => {
+        let convert_output = match convert_result {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_dir_all(&work_dir).await;
+                return Err(anyhow!("failed to spawn soffice: {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_dir_all(&work_dir).await;
+                return Err(anyhow!(
+                    "soffice conversion timed out after {}s — this is a known headless LibreOffice failure mode, not necessarily a problem with this specific file",
+                    COMMAND_TIMEOUT.as_secs()
+                ));
+            }
+        };
+
+        tracing::info!("render_document_pages: soffice conversion finished (success={})", convert_output.status.success());
+
+        if !convert_output.status.success() {
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
             return Err(anyhow!(
-                "soffice conversion timed out after {}s — this is a known headless LibreOffice failure mode, not necessarily a problem with this specific file",
-                COMMAND_TIMEOUT.as_secs()
+                "soffice conversion failed: {}",
+                String::from_utf8_lossy(&convert_output.stderr)
             ));
         }
+
+        format!("{work_dir}/input.pdf")
     };
-
-    tracing::info!("render_document_pages: soffice conversion finished (success={})", convert_output.status.success());
-
-    if !convert_output.status.success() {
-        let _ = tokio::fs::remove_dir_all(&work_dir).await;
-        return Err(anyhow!(
-            "soffice conversion failed: {}",
-            String::from_utf8_lossy(&convert_output.stderr)
-        ));
-    }
-
-    let pdf_path = format!("{work_dir}/input.pdf");
 
     tracing::info!("render_document_pages: starting pdftoppm rendering");
 
-    // Render PDF pages to PNG.
     let render_result = tokio::time::timeout(
         COMMAND_TIMEOUT,
         tokio::process::Command::new("pdftoppm")
@@ -679,18 +663,6 @@ pub async fn render_document_pages(state: &Arc<AppState>, doc_bytes: &[u8], exte
     Ok(pages_b64)
 }
 
-/// Full ingestion pipeline for an office document: render pages, describe
-/// each via vision, concatenate into one text blob. Vision runs exactly
-/// once per page, ever - this cost is paid at ingestion time only.
-///
-/// Pages are described with BOUNDED concurrency, not sequentially and not
-/// fully unbounded either. A first attempt at this used
-/// futures::future::join_all to fire every page's vision call at once,
-/// which fixed the sequential-timeout problem but immediately hit
-/// Ollama's own concurrent-request rate limit (429 "too many concurrent
-/// requests") on any document with more than a handful of pages. This
-/// caps concurrency instead, keeping real parallelism (much faster than
-/// fully sequential) while staying under whatever the actual limit is.
 pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], extension: &str) -> Result<String> {
     use futures::stream::StreamExt;
 
@@ -703,10 +675,6 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
         .collect()
         .await;
 
-    // NOTE: buffer_unordered does not preserve input order in its output
-    // order, but we need pages in document order in the final text. Since
-    // describe_page_image already tags each result with "--- Page N ---",
-    // sort by that tag rather than relying on completion order.
     let mut described: Vec<String> = results.into_iter().collect::<Result<Vec<_>>>()?;
     described.sort_by_key(|s| {
         s.lines()
@@ -724,12 +692,6 @@ pub async fn ingest_document_to_text(state: &Arc<AppState>, doc_bytes: &[u8], ex
     Ok(full_text)
 }
 
-/// Processes rich-text HTML from the editor: finds every embedded base64
-/// image, runs each through the vision model to get a searchable text
-/// description (replacing the image in place), then strips remaining HTML
-/// down to clean, structure-preserving plain text. This is what makes a
-/// pasted image in a manual note just as searchable as an uploaded
-/// document's diagrams - same vision pipeline, just a different source.
 pub async fn process_rich_html(state: &Arc<AppState>, html: &str) -> Result<String> {
     let img_re = regex::Regex::new(
         r#"<img[^>]*src="data:image/(?:png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=]+)"[^>]*>"#,
@@ -762,18 +724,14 @@ pub async fn process_rich_html(state: &Arc<AppState>, html: &str) -> Result<Stri
     }
     result.push_str(&html[last_end..]);
 
-    // Turn common block-level HTML into newlines so paragraph/list
-    // structure survives as plain text, then strip whatever tags remain.
     let block_re = regex::Regex::new(r"(?i)</(p|div|li|h[1-6])\s*>|<br\s*/?>")?;
     let with_breaks = block_re.replace_all(&result, "\n");
     let tag_re = regex::Regex::new(r"<[^>]+>")?;
     let plain = tag_re.replace_all(&with_breaks, "");
 
-    // The tag stripping above tends to leave runs of blank lines - collapse them.
     let collapse_re = regex::Regex::new(r"\n{3,}")?;
     let cleaned = collapse_re.replace_all(&plain, "\n\n");
 
-    // Decode basic HTML entities Quill commonly emits.
     let cleaned = cleaned
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
